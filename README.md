@@ -13,7 +13,12 @@
 
 Скачай ZIP из [предварительного релиза 1.3-rc.2](https://github.com/lsklx/keycollector-xmlriver-patch/releases/tag/v1.3-rc.2). В архиве находится инструкция по установке и откату.
 
-Если папки Key Collector 4 нет в `%ProgramFiles%`, вставь в адресную строку Проводника `%USERPROFILE%\AppData\Local\Programs\Key Collector 4`. В этой папке открой `Modules` для установки патча.
+Key Collector 4 обычно находится в одной из двух папок.
+
+- Установка для всех пользователей — `%ProgramFiles%\Key Collector 4`.
+- Установка для текущего пользователя — `%USERPROFILE%\AppData\Local\Programs\Key Collector 4`.
+
+Вставь нужный путь в адресную строку Проводника и открой папку `Modules` для установки патча.
 
 ## Как пользоваться
 
