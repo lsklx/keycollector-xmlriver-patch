@@ -27,6 +27,8 @@ internal static class Verify
 {
     [DllImport("dwmapi.dll", ExactSpelling = true)]
     private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out uint color, int size);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool IsWindowEnabled(IntPtr window);
 
     [STAThread]
     private static void Main(string[] args)
@@ -232,7 +234,162 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
             Assert(emptyControls.Children.OfType<TextBlock>().Single().Text.Contains("Запросов к XMLRiver: до 0. Стоимость: до 0 ₽"),
                 "empty active group does not include other groups");
             emptyGroup.Close();
+            VerifySeasonalityResume(project, store, keyword);
+            VerifyQuickSerpResume(project, store, work);
+            VerifyModelessTools(project, store, work);
         }
+    }
+
+    private static void VerifyModelessTools(IProjectManager project, SeasonalityStore keywords, string work)
+    {
+        var owner = new Window { Width = 260, Height = 145, ShowActivated = false };
+        var frequencyWindows = new ProjectToolWindows();
+        var serpWindows = new ProjectToolWindows();
+        var frequency = new SeasonalityWindow(project, null);
+        var serp = new QuickSerpWindow(keywords, new QuickSerpJobStore(project), null, null, new[] { 1 }, "QA", null,
+            Path.Combine(work, "test-modeless-serp-region.txt"));
+        owner.Show();
+        try
+        {
+            frequencyWindows.Show(project, frequency, owner);
+            serpWindows.Show(project, serp, owner);
+            Assert(frequency.IsVisible && serp.IsVisible && IsWindowEnabled(new WindowInteropHelper(owner).Handle),
+                "both collection tools stay open without disabling the main window");
+            frequency.WindowState = WindowState.Minimized;
+            Assert(frequencyWindows.TryActivate(project) && frequency.WindowState == WindowState.Normal,
+                "calling the same tool activates and restores its existing window");
+            frequencyWindows.Close(project);
+            serpWindows.Close(project);
+            Assert(!frequencyWindows.TryActivate(project) && !serpWindows.TryActivate(project),
+                "closed project tools are no longer registered");
+        }
+        finally
+        {
+            owner.Close();
+        }
+    }
+
+    private static void VerifyQuickSerpResume(IProjectManager project, SeasonalityStore keywords, string work)
+    {
+        var jobs = new QuickSerpJobStore(project);
+        var rows = keywords.Keywords(false).ToArray();
+        var request = new QuickSerpRequest(QuickSerpSource.YandexLive, 30, "213", "ru", "ru", "desktop", "example.ru", true);
+        var pending = new PendingQuickSerp(QuickSerpJob.Create(request, rows));
+        var written = new List<long>();
+        Action<SeasonalityKeyword, QuickSerpResult> write = (row, result) =>
+        {
+            Assert(result.Items.Count == 3 && result.DocsCount == 75L, "rebuild the full result including the cached page");
+            written.Add(row.Id);
+        };
+        Func<QuickSerpRequest, string, int, CancellationToken, QuickSerpPage> fetch = (query, phrase, page, token) =>
+            new QuickSerpPage(new[] { new QuickSerpItem(page * 10 + 1, new Uri("https://another.example/"), "Title", "Snippet") }, 10, 75);
+        jobs.Start(pending, null);
+        using (var cancellation = new CancellationTokenSource())
+            Throws<OperationCanceledException>(() => QuickSerpJobRunner.Collect(jobs, pending, keywords.IsCurrentKeyword, write, fetch,
+                saved => cancellation.Cancel(), cancellation.Token));
+        Assert(written.SequenceEqual(rows.Take(2).Select(row => row.Id)) && jobs.Pending().Next == 2,
+            "persist the two finished phrases after a controlled stop");
+
+        pending = jobs.Pending();
+        Assert(pending.Job.Region == "213" && pending.Job.TargetHost == "example.ru" &&
+            pending.Job.Source == QuickSerpSource.YandexLive, "preserve the source, domain, and region on reopening");
+        Throws<ProviderException>(() => QuickSerpJobRunner.Collect(jobs, pending, keywords.IsCurrentKeyword, write,
+            (query, phrase, page, token) =>
+            {
+                if (page == 1)
+                    throw new ProviderException(500);
+                return fetch(query, phrase, page, token);
+            }, saved => { }, CancellationToken.None));
+        Assert(jobs.Pending().Next == 2 && jobs.CachedPageCount(pending.Job.Id) == 1,
+            "keep the first page when a later page returns error 500");
+
+        jobs.SaveTiming(QuickSerpSource.YandexXml, 1.1m);
+        jobs.SaveTiming(QuickSerpSource.YandexLive, 3.8m);
+        var reopened = new QuickSerpJobStore(project);
+        var timings = reopened.ReadTimings();
+        Assert(timings[QuickSerpSource.YandexXml] == 1.1m && timings[QuickSerpSource.YandexLive] == 3.8m,
+            "track actual XML and live search speeds separately");
+        var window = new QuickSerpWindow(keywords, reopened, null, null, new[] { 1 }, "QA", null,
+            Path.Combine(work, "test-quick-serp-region.txt"));
+        var body = (StackPanel)((DockPanel)window.Content).Children[1];
+        Assert(body.Children.OfType<TextBlock>().First().Text.Contains("До 2 запросов. Примерно 8 сек") &&
+            body.Children.OfType<StackPanel>().Last().Children.OfType<Button>()
+                .Single(button => Equals(button.Content, "Продолжить")).Visibility == Visibility.Visible,
+            "offer to resume and estimate only the remaining possible pages");
+        window.Close();
+
+        var sent = new List<int>();
+        QuickSerpJobRunner.Collect(reopened, reopened.Pending(), keywords.IsCurrentKeyword, write,
+            (query, phrase, page, token) =>
+            {
+                sent.Add(page);
+                return fetch(query, phrase, page, token);
+            }, saved => { }, CancellationToken.None);
+        Assert(sent.SequenceEqual(new[] { 1, 2 }) && written.SequenceEqual(rows.Select(row => row.Id)) &&
+            reopened.Pending() == null, "finish the same job without resending the cached page or rewriting complete phrases");
+    }
+
+    private static void VerifySeasonalityResume(IProjectManager project, SeasonalityStore store, SeasonalityKeyword keyword)
+    {
+        var today = DateTime.UtcNow.AddHours(3).Date;
+        var period = new SeasonalityPeriod("day", today.AddDays(-40), today.AddDays(-38));
+        var run = new SeasonalityRun();
+        var job = new SeasonalityJob
+        {
+            RunId = run.Id, StartedAt = run.StartedAt,
+            Grouping = period.Grouping, Start = SeasonalitySeries.DateKey(period.Start), End = SeasonalitySeries.DateKey(period.End),
+            Regions = "213", Devices = "desktop", UpdateTable = true,
+            Rows = new[] { keyword }, Masks = SeasonalityMasks.Defaults.ToArray()
+        };
+        var pending = new PendingSeasonality(job, new SeasonalityProgress());
+        var series = new SeasonalitySeries(period.Dates().ToDictionary(SeasonalitySeries.DateKey, date => 5L), 0);
+        store.StartJob(pending, null);
+        var sent = new List<string>();
+        var firstWindow = new SeasonalityWindow(project, null);
+        using (var cancellation = new CancellationTokenSource())
+        {
+            Throws<OperationCanceledException>(() => firstWindow.Collect(pending, false, new Progress<string>(),
+                null, cancellation.Token, (query, requestPeriod, token) =>
+                {
+                    sent.Add(query);
+                    cancellation.Cancel();
+                    return series;
+                }));
+        }
+        firstWindow.Close();
+        Assert(sent.SequenceEqual(new[] { keyword.Phrase }), "stop after the first response without sending a second request");
+        var reopenedStore = new SeasonalityStore(project);
+        var reopened = reopenedStore.Pending();
+        Assert(reopened.Progress.Next == 1 && reopened.Progress.UpdatedFields == 1 &&
+            reopened.Job.RunId == run.Id && reopened.Job.Start == job.Start && reopened.Job.Regions == "213",
+            "reopen the same pending job and its checkpoint");
+
+        var quote = SeasonalityMasks.Defaults[1];
+        Assert(store.Save(run, keyword, quote, SeasonalityMasks.Build(keyword.Phrase, quote), period, "213", "desktop", series),
+            "simulate a response stored before its checkpoint was committed");
+        var secondWindow = new SeasonalityWindow(project, null);
+        var resume = DialogControls(secondWindow).Children.OfType<WrapPanel>().SelectMany(row => row.Children.OfType<Button>())
+            .Single(button => Equals(button.Content, "Продолжить"));
+        Assert(resume.IsEnabled && resume.Visibility == Visibility.Visible, "offer to resume when the window opens again");
+        Assert(DialogControls(secondWindow).Children.OfType<TextBlock>().Single().Text.Contains("До завершения примерно 4 сек"),
+            "estimate remaining time from the three pending masks");
+        string summary = secondWindow.Collect(reopened, true, new Progress<string>(), null, CancellationToken.None,
+            (query, requestPeriod, token) =>
+            {
+                sent.Add(query);
+                return series;
+            });
+        secondWindow.Close();
+        Assert(sent.Skip(1).SequenceEqual(SeasonalityMasks.Defaults.Skip(2).Select(mask => SeasonalityMasks.Build(keyword.Phrase, mask))) &&
+            sent.Count == 3, "resume sends only the masks with no stored response");
+        Assert(summary.Contains("Проверено масок: 4") && summary.Contains("Обновлено ячеек частот: 4") &&
+            reopenedStore.Pending() == null && reopenedStore.Read().Count(item => item.RunId == run.Id) == 4,
+            "preserve one run and all four results, then clear the finished checkpoint");
+
+        var full = new SeasonalityPeriod("day", today.AddDays(-60), today.AddDays(-1));
+        var nextDay = full.AvailableForRequest(today.AddDays(1));
+        Assert(nextDay.Start == full.Start.AddDays(1) && nextDay.End == full.End &&
+            full.AvailableForRequest(today.AddDays(60)) == null, "continue only the dates still allowed by Wordstat");
     }
 
     private static void VerifyRollingFrequency(Func<DbConnectionProxy> open, XmlRiverFrequencyStore frequencies,
@@ -511,7 +668,10 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
         var controls = DialogControls(window);
         var status = controls.Children.OfType<TextBlock>().Single();
         Assert(window.Title == "СБОР ЧАСТОТ XMLRIVER", "title of the unified frequency window");
-        Assert(status.Text.Contains("Запросов к XMLRiver: до 1. Стоимость: до 0,025 ₽"), "estimate only for supported masks");
+        Assert(status.Text.Contains("Запросов к XMLRiver: до 4. Стоимость: до 0,1 ₽"), "estimate all four masks in the default period");
+        Assert(status.Text.Contains("Примерное время — 6 сек") &&
+            CollectionTime.Estimate(250) == "5 мин 30 сек" &&
+            CollectionTime.Estimate(3000) == "1 ч 6 мин 0 сек", "format time using the measured request rate");
         var options = ((StackPanel)controls.Children[0]).Children.OfType<WrapPanel>().ToArray();
         var mode = options[0].Children.OfType<ComboBox>().Single(combo => combo.Items.Contains("Все фразы"));
         Assert(Equals(mode.SelectedItem, "Только отмеченные фразы"), "default to marked phrases in seasonality");
@@ -528,9 +688,13 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
         var preset = options.SelectMany(row => row.Children.OfType<ComboBox>())
             .Single(combo => combo.Items.Contains("Свой период"));
         var dates = options[1].Children.OfType<DatePicker>().ToArray();
-        var lastMonth = dates[1].SelectedDate.Value;
-        Assert(preset.SelectedIndex == 2, "default to a full year");
+        var grouping = options[1].Children.OfType<ComboBox>().Single(combo => combo.Items.Contains("Дни"));
+        var today = DateTime.UtcNow.AddHours(3).Date;
+        Assert(Equals(preset.SelectedItem, "Последние 60 дней") && Equals(grouping.SelectedItem, "Дни") &&
+            dates[0].SelectedDate.Value == today.AddDays(-60) && dates[1].SelectedDate.Value == today.AddDays(-1),
+            "default to the latest 60 complete days");
         preset.SelectedIndex = 2;
+        var lastMonth = dates[1].SelectedDate.Value;
         Assert(dates[0].SelectedDate.Value == lastMonth.AddDays(1).AddMonths(-12), "year preset");
         var exact = options.SelectMany(row => row.Children.OfType<CheckBox>())
             .Where(item => new[] { "\"QUERY\"", "\"!QUERY\"", "Своя маска" }.Contains((string)item.Content)).ToArray();
@@ -545,9 +709,7 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
         Assert(dates[0].SelectedDate.Value == new DateTime(2025, 3, 1) &&
             dates[1].SelectedDate.Value == new DateTime(2025, 3, 31), "calendar month picker");
         Assert(exact.All(item => !item.IsEnabled && item.IsChecked == false), "show unavailable masks as unchecked for the chosen month");
-        var grouping = options[1].Children.OfType<ComboBox>().Single(combo => combo.Items.Contains("Дни"));
         preset.SelectedIndex = preset.Items.IndexOf("Последние 60 дней");
-        var today = DateTime.UtcNow.AddHours(3).Date;
         Assert(grouping.SelectedItem.ToString() == "Дни" && dates[0].SelectedDate.Value == today.AddDays(-60) &&
             dates[1].SelectedDate.Value == today.AddDays(-1), "preset for the latest 60 complete days");
         Assert(status.Text.Contains("Запросов к XMLRiver: до 4. Стоимость: до 0,1 ₽"), "one history request per mask across 60 days");

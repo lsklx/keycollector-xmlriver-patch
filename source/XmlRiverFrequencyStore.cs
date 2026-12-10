@@ -93,22 +93,22 @@ SELECT KeywordId," + string.Join(",", columns) + " FROM month_rows GROUP BY Keyw
             new Dictionary<string, long> { { SeasonalitySeries.DateKey(MonthStart(month)), value } });
     }
 
-    internal void SaveSeries(long keywordId, IEnumerable<int> slots, string query, string regions, string devices,
-        SeasonalityPeriod period, SeasonalitySeries series)
+    internal bool SaveSeries(long keywordId, IEnumerable<int> slots, string query, string regions, string devices,
+        SeasonalityPeriod period, SeasonalitySeries series, SeasonalityKeyword keyword = null)
     {
         if (period.Grouping == "week" || series.Values.Count == 0)
-            return;
-        Save(keywordId, slots, query, regions, devices, period.Grouping == "month", series.Values);
+            return false;
+        return Save(keywordId, slots, query, regions, devices, period.Grouping == "month", series.Values, keyword);
     }
 
-    internal void SaveDays(long keywordId, IEnumerable<int> slots, string query, string regions, string devices, IDictionary<string, long> values)
+    internal bool SaveDays(long keywordId, IEnumerable<int> slots, string query, string regions, string devices,
+        IDictionary<string, long> values, SeasonalityKeyword keyword = null)
     {
-        if (values.Count != 0)
-            Save(keywordId, slots, query, regions, devices, false, values);
+        return values.Count != 0 && Save(keywordId, slots, query, regions, devices, false, values, keyword);
     }
 
-    private void Save(long keywordId, IEnumerable<int> slots, string query, string regions, string devices,
-        bool isMonth, IDictionary<string, long> values)
+    private bool Save(long keywordId, IEnumerable<int> slots, string query, string regions, string devices,
+        bool isMonth, IDictionary<string, long> values, SeasonalityKeyword keyword = null)
     {
         bool rebuilt;
         using (var connection = project.SQLProjectHelper.GetSyncConnection())
@@ -116,6 +116,14 @@ SELECT KeywordId," + string.Join(",", columns) + " FROM month_rows GROUP BY Keyw
         using (var command = connection.CreateCommand())
         {
             command.Transaction = transaction;
+            if (keyword != null)
+            {
+                SetCommand(command, @"SELECT 1 FROM Keywords k JOIN KeywordGroups g ON g.Id=k.GroupId
+WHERE k.Id=@p0 AND k.KeyText=@p1 AND k.GroupId=@p2 AND k.IsLocked=0 AND g.IsRemoved=0 AND g.IsTrashBin=0",
+                    keywordId, keyword.Phrase, keyword.GroupId);
+                if (command.ExecuteScalar() == null)
+                    return false;
+            }
             foreach (int slot in slots)
             {
                 var scope = new object[] { keywordId, slot, query, Canonical(regions), Canonical(devices) };
@@ -133,6 +141,7 @@ SELECT Id,@p1,@p2,@p3,@p4,@p5,@p6,@p7 FROM Keywords WHERE Id=@p0 AND IsLocked=0"
         var changed = GridChanged;
         if (changed != null)
             changed(project, rebuilt ? (long?)null : keywordId);
+        return true;
     }
 
     private static bool ProjectGrid(DbCommand command, long? keywordId, DateTime month)
@@ -199,6 +208,12 @@ SELECT Id,@p1,@p2,@p3,@p4,@p5,@p6,@p7 FROM Keywords WHERE Id=@p0 AND IsLocked=0"
 
     private static void Execute(DbCommand command, string sql, params object[] values)
     {
+        SetCommand(command, sql, values);
+        command.ExecuteNonQuery();
+    }
+
+    private static void SetCommand(DbCommand command, string sql, params object[] values)
+    {
         command.CommandText = sql;
         command.Parameters.Clear();
         for (int i = 0; i < values.Length; i++)
@@ -208,6 +223,5 @@ SELECT Id,@p1,@p2,@p3,@p4,@p5,@p6,@p7 FROM Keywords WHERE Id=@p0 AND IsLocked=0"
             parameter.Value = values[i];
             command.Parameters.Add(parameter);
         }
-        command.ExecuteNonQuery();
     }
 }

@@ -55,7 +55,7 @@ internal sealed class SeasonalityWindow : Window
     private readonly ComboBox periodPreset = new ComboBox
     {
         ItemsSource = new[] { "Предыдущий месяц", "Выбранный месяц", "Год (12 полных месяцев)", "Свой период", "Последние 60 дней" },
-        SelectedIndex = 2
+        SelectedIndex = 4
     };
     private readonly DatePicker start = new DatePicker { MinWidth = 120 };
     private readonly DatePicker end = new DatePicker { MinWidth = 120 };
@@ -74,6 +74,7 @@ internal sealed class SeasonalityWindow : Window
         ToolTip = "Обновить колонки XMLRiver за последний календарный месяц и за 12 полных месяцев."
     };
     private readonly Button run = new Button { Content = "Собрать", MinWidth = 100 };
+    private readonly Button resume = new Button { Content = "Продолжить", MinWidth = 100, Visibility = Visibility.Collapsed };
     private readonly Button cancel = new Button { Content = "Остановить", MinWidth = 100, IsEnabled = false };
     private readonly TextBlock status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 10) };
     private readonly TextBlock maskSupport = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4) };
@@ -81,6 +82,8 @@ internal sealed class SeasonalityWindow : Window
     private readonly SeasonalityDetails detail = new SeasonalityDetails();
     private readonly StackPanel options = new StackPanel();
     private CancellationTokenSource activeRun;
+    private PendingSeasonality pending;
+    private bool closeAfterStop;
     private bool updatingPeriod;
     private bool updatingMaskSupport;
     private SeasonalityKeyword[] keywords;
@@ -135,7 +138,7 @@ internal sealed class SeasonalityWindow : Window
         options.Children.Add(Row("Маски", masks[0], masks[1], masks[2], masks[3], customMask));
         options.Children.Add(maskSupport);
         options.Children.Add(Row(updateFrequencyColumns));
-        controls.Children.Add(Row(run, cancel));
+        controls.Children.Add(Row(run, resume, cancel));
         controls.Children.Add(status);
 
         root.Children.Add(detail.WithResults(results));
@@ -171,6 +174,7 @@ internal sealed class SeasonalityWindow : Window
         };
         LoadRows();
         results.ItemsSource = store.Read();
+        pending = store.Pending();
         UpdateEstimate();
 
         results.SelectionChanged += (sender, args) => ShowDetails();
@@ -196,6 +200,7 @@ internal sealed class SeasonalityWindow : Window
         }
         customMask.TextChanged += (sender, args) => UpdateEstimate();
         run.Click += RunClicked;
+        resume.Click += async (sender, args) => await RunJob(pending, true);
         cancel.Click += (sender, args) => activeRun.Cancel();
         Closing += OnClosing;
     }
@@ -351,12 +356,22 @@ internal sealed class SeasonalityWindow : Window
             ? rows.Sum(row => (long)selectedMasks.Where(mask => (row.MissingFrequencyFields & (1 << mask.Key)) != 0)
                 .Select(mask => mask.Value).Distinct(StringComparer.Ordinal).Count())
             : (long)rows.Length * selectedMasks.Select(mask => mask.Value).Distinct(StringComparer.Ordinal).Count();
-        run.IsEnabled = eligibleRows > 0 && selectedMasks.Length > 0;
+        run.IsEnabled = activeRun == null && eligibleRows > 0 && selectedMasks.Length > 0;
+        resume.Visibility = pending == null ? Visibility.Collapsed : Visibility.Visible;
+        resume.IsEnabled = activeRun == null && pending != null;
         decimal estimatedCost = count * 25m / 1000m;
         status.Text = "Фраз к обработке: " + eligibleRows + ". Масок: " + selectedMasks.Length +
             ". Запросов к XMLRiver: до " + count +
             ". Стоимость: до " + estimatedCost.ToString("0.###", CultureInfo.GetCultureInfo("ru-RU")) +
-            " ₽ по ставке 25 ₽ за 1000 запросов, без учёта повторов при ошибках.";
+            " ₽. Примерное время — " + CollectionTime.Estimate(count) +
+            ". Ставка 25 ₽ за 1000 запросов, без учёта повторов при ошибках.";
+        if (pending != null)
+        {
+            int total = pending.Job.Work().Count();
+            status.Text = "Есть прерванный сбор. Проверено масок: " + pending.Progress.Next +
+                " из " + total + ". До завершения примерно " + CollectionTime.Estimate(total - pending.Progress.Next) +
+                ". Новый сбор. " + status.Text;
+        }
     }
 
     private async void RunClicked(object sender, RoutedEventArgs args)
@@ -388,9 +403,43 @@ internal sealed class SeasonalityWindow : Window
             return;
         }
 
+        if (pending != null && MessageBox.Show(this, "Заменить прерванное задание новым? Собранные результаты останутся в проекте.",
+            Title, MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+
+        var collectionRun = new SeasonalityRun();
+        var masks = new string[SeasonalityMasks.Defaults.Length];
+        foreach (var mask in selectedMasks)
+            masks[mask.Key] = mask.Value;
+        var next = new PendingSeasonality(new SeasonalityJob
+        {
+            RunId = collectionRun.Id, StartedAt = collectionRun.StartedAt,
+            Grouping = period.Grouping, Start = SeasonalitySeries.DateKey(period.Start), End = SeasonalitySeries.DateKey(period.End),
+            Regions = regionList, Devices = deviceList, PreviousMonth = previousMonth, UpdateTable = updateTable,
+            MissingOnly = missing, Rows = rows, Masks = masks
+        }, new SeasonalityProgress());
+        try
+        {
+            store.StartJob(next, pending == null ? null : pending.Job.RunId);
+            pending = next;
+        }
+        catch (Exception error)
+        {
+            Program.Log("seasonality job creation failed type=" + error.GetType().Name);
+            status.Text = "Не удалось сохранить задание.";
+            return;
+        }
+        await RunJob(next, false);
+    }
+
+    private async Task RunJob(PendingSeasonality task, bool continuing)
+    {
+        if (task == null || activeRun != null)
+            return;
         activeRun = new CancellationTokenSource();
         options.IsEnabled = false;
         run.IsEnabled = false;
+        resume.IsEnabled = false;
         cancel.IsEnabled = true;
         status.Text = "Запрашиваю данные Wordstat…";
         var progress = new Progress<string>(message => { if (activeRun != null) status.Text = message; });
@@ -408,8 +457,8 @@ internal sealed class SeasonalityWindow : Window
         string outcome;
         try
         {
-            outcome = await Task.Run(() => Collect(rows, selectedMasks, missing, previousMonth, period,
-                regionList, deviceList, progress, updateTable ? rowSaved : null, activeRun.Token));
+            outcome = await Task.Run(() => Collect(task, continuing, progress,
+                task.Job.UpdateTable ? rowSaved : null, activeRun.Token));
         }
         catch (OperationCanceledException)
         {
@@ -418,6 +467,10 @@ internal sealed class SeasonalityWindow : Window
         catch (ProviderException error)
         {
             outcome = "XMLRiver остановил сбор. Код ошибки: " + error.Code + ". Уже записанные ряды сохранены.";
+        }
+        catch (ArgumentException error)
+        {
+            outcome = error.Message;
         }
         catch (Exception error)
         {
@@ -429,6 +482,7 @@ internal sealed class SeasonalityWindow : Window
         {
             if (pendingRefresh && refreshFrequencies != null && !await RefreshFrequencyTable())
                 outcome += " Не удалось обновить таблицу Key Collector.";
+            pending = store.Pending();
             if (MissingOnly)
                 LoadRows();
             results.ItemsSource = store.Read();
@@ -444,6 +498,11 @@ internal sealed class SeasonalityWindow : Window
             activeRun.Dispose();
             activeRun = null;
             options.IsEnabled = true;
+        }
+        if (closeAfterStop)
+        {
+            Close();
+            return;
         }
         UpdateEstimate();
         status.Text = outcome + " " + status.Text;
@@ -463,97 +522,112 @@ internal sealed class SeasonalityWindow : Window
         }
     }
 
-    private string Collect(SeasonalityKeyword[] rows, KeyValuePair<int, string>[] selectedMasks, bool missing,
-        bool previousMonth, SeasonalityPeriod period,
-        string regionList, string deviceList, IProgress<string> progress, Action frequencySaved, CancellationToken token)
+    internal string Collect(PendingSeasonality task, bool continuing, IProgress<string> progress,
+        Action frequencySaved, CancellationToken token, Func<string, SeasonalityPeriod, CancellationToken, SeasonalitySeries> fetch = null)
     {
-        int saved = 0, failed = 0, incomplete = 0, updatedFields = 0, partialFields = 0, skippedFields = 0;
+        var job = task.Job;
+        var checkpoint = task.Progress;
+        var period = job.SavedPeriod();
+        var requestPeriod = period.AvailableForRequest(DateTime.UtcNow.AddHours(3).Date);
+        if (requestPeriod == null)
+            throw new ArgumentException("Даты прерванного сбора вышли за пределы доступных 60 дней. Выбери новый период.");
+        if (job.PreviousMonth && period.Start != XmlRiverFrequencyStore.CurrentMonth().AddMonths(-1))
+            throw new ArgumentException("С момента запуска сменился предыдущий месяц. Для этого периода создай новый сбор.");
+
+        var run = store.BeginRun(job.RunId, job.StartedAt);
         int expectedPeriods = period.Dates().Count();
-        var masks = selectedMasks.GroupBy(mask => mask.Value, StringComparer.Ordinal).ToArray();
-        var client = provider.Client;
-        var collectionRun = store.BeginRun();
-        foreach (var row in rows)
+        bool recoverFirst = continuing;
+        foreach (var work in job.Work().Skip(checkpoint.Next))
         {
-            foreach (var mask in masks)
+            token.ThrowIfCancellationRequested();
+            var row = work.Row;
+            var recovered = recoverFirst ? store.ReadRunSeries(run.Id, row, work.Mask) : null;
+            recoverFirst = false;
+            bool tableUpdated = false;
+            try
             {
-                token.ThrowIfCancellationRequested();
-                var slots = mask.Where(item => !missing || (row.MissingFrequencyFields & (1 << item.Key)) != 0)
-                    .Select(item => item.Key).ToArray();
-                if (slots.Length == 0)
-                    continue;
-                try
+                if (!store.IsCurrentKeyword(row))
+                    throw new System.IO.InvalidDataException("Фраза изменилась или недоступна.");
+                string query = SeasonalityMasks.Build(row.Phrase, work.Mask);
+                var series = recovered;
+                if (series == null)
                 {
-                    string query = SeasonalityMasks.Build(row.Phrase, mask.Key);
-                    SeasonalitySeries series;
-                    if (previousMonth)
-                    {
-                        int frequency = client.FetchFrequency(query, regionList, deviceList, token).Value;
-                        series = SeasonalitySeries.FromMonth(period.Start, frequency);
-                    }
-                    else
-                    {
+                    if (!job.PreviousMonth)
                         ValidateDynamicsQuery(query, period);
-                        series = client.FetchSeasonality(query, regionList, deviceList, period, token);
-                    }
-                    token.ThrowIfCancellationRequested();
-                    series = store.CompleteFromHistory(row, mask.Key, query, period, regionList, deviceList, series);
-                    token.ThrowIfCancellationRequested();
-                    if (store.Save(collectionRun, row, mask.Key, query, period, regionList, deviceList, series))
+                    series = fetch == null ? FetchJobSeries(job, query, requestPeriod, token) : fetch(query, requestPeriod, token);
+                    if (!ReferenceEquals(period, requestPeriod))
+                        series = series.Within(period);
+                    series = store.CompleteFromHistory(row, work.Mask, query, period, job.Regions, job.Devices, series);
+                    if (!store.Save(run, row, work.Mask, query, period, job.Regions, job.Devices, series))
+                        throw new System.IO.InvalidDataException("Фраза изменилась или недоступна.");
+                }
+
+                bool incomplete = series.Values.Count != expectedPeriods;
+                if (incomplete)
+                    checkpoint.Incomplete++;
+                if (job.UpdateTable)
+                {
+                    if (series.Values.Count != 0 && period.Grouping != "week" &&
+                        UpdateFrequencyArchive(row, work.Mask, work.Slots, query, job.Regions, job.Devices, period, series))
                     {
-                        saved++;
-                        if (series.Values.Count != expectedPeriods)
-                            incomplete++;
-                        if (frequencySaved != null)
-                        {
-                            if (series.Values.Count != 0 && period.Grouping != "week")
-                            {
-                                UpdateFrequencyArchive(row.Id, mask.Key, slots, query, regionList, deviceList, period, series);
-                                updatedFields += slots.Length;
-                                if (series.Values.Count != expectedPeriods)
-                                    partialFields += slots.Length;
-                                frequencySaved();
-                            }
-                            else
-                                skippedFields += slots.Length;
-                        }
+                        checkpoint.UpdatedFields += work.Slots.Length;
+                        if (incomplete)
+                            checkpoint.PartialFields += work.Slots.Length;
+                        tableUpdated = true;
                     }
                     else
-                        failed++;
+                        checkpoint.SkippedFields += work.Slots.Length;
                 }
-                catch (ProviderException error)
-                {
-                    if (IsGlobalProviderFailure(error.Code))
-                        throw;
-                    failed++;
-                    Program.Log("seasonality request failed keywordId=" + row.Id + " providerCode=" + error.Code);
-                }
-                catch (System.IO.InvalidDataException)
-                {
-                    failed++;
-                    Program.Log("seasonality response or phrase invalid keywordId=" + row.Id);
-                }
-                if ((saved + failed) % 12 == 0)
-                    progress.Report("Сохранено рядов: " + saved + ". Ошибок: " + failed + ".");
             }
+            catch (ProviderException error)
+            {
+                if (IsGlobalProviderFailure(error.Code))
+                    throw;
+                checkpoint.Failed++;
+                Program.Log("seasonality request failed keywordId=" + row.Id + " providerCode=" + error.Code);
+            }
+            catch (System.IO.InvalidDataException)
+            {
+                checkpoint.Failed++;
+                Program.Log("seasonality response or phrase invalid keywordId=" + row.Id);
+            }
+
+            checkpoint.Next++;
+            store.SaveProgress(task);
+            if (tableUpdated && frequencySaved != null)
+                frequencySaved();
+            if (checkpoint.Next % 12 == 0)
+                progress.Report("Проверено масок: " + checkpoint.Next + ". Ошибок: " + checkpoint.Failed + ".");
         }
-        string summary = "Сохранено рядов: " + saved + ". С пропусками: " + incomplete + ". Ошибок: " + failed + ".";
-        return frequencySaved == null ? summary :
-            summary + " Обновлено ячеек частот: " + updatedFields + " (по неполным дневным рядам: " + partialFields +
-            "). Пропущено ячеек частот: " + skippedFields + ".";
+        store.FinishJob(job.RunId);
+        string summary = "Проверено масок: " + checkpoint.Next + ". С пропусками: " + checkpoint.Incomplete +
+            ". Ошибок: " + checkpoint.Failed + ".";
+        if (!ReferenceEquals(period, requestPeriod))
+            summary += " Для оставшихся масок запрошены только ещё доступные даты.";
+        return !job.UpdateTable ? summary :
+            summary + " Обновлено ячеек частот: " + checkpoint.UpdatedFields + " (по неполным дневным рядам: " +
+            checkpoint.PartialFields + "). Пропущено ячеек частот: " + checkpoint.SkippedFields + ".";
     }
 
-    private void UpdateFrequencyArchive(long keywordId, string mask, IEnumerable<int> slots, string query, string regions,
+    private SeasonalitySeries FetchJobSeries(SeasonalityJob job, string query, SeasonalityPeriod period, CancellationToken token)
+    {
+        var client = provider.Client;
+        return job.PreviousMonth
+            ? SeasonalitySeries.FromMonth(period.Start, client.FetchFrequency(query, job.Regions, job.Devices, token).Value)
+            : client.FetchSeasonality(query, job.Regions, job.Devices, period, token);
+    }
+
+    private bool UpdateFrequencyArchive(SeasonalityKeyword keyword, string mask, IEnumerable<int> slots, string query, string regions,
         string devices, SeasonalityPeriod period, SeasonalitySeries series)
     {
         if (period.Grouping == "day")
         {
             var oldest = XmlRiverFrequencyStore.CurrentMonth().AddMonths(-12);
             var latest = DateTime.UtcNow.AddHours(3).Date.AddDays(-1);
-            frequencyStore.SaveDays(keywordId, slots, query, regions, devices,
-                store.ArchivedDays(keywordId, mask, query, regions, devices, oldest, latest));
+            return frequencyStore.SaveDays(keyword.Id, slots, query, regions, devices,
+                store.ArchivedDays(keyword.Id, mask, query, regions, devices, oldest, latest), keyword);
         }
-        else
-            frequencyStore.SaveSeries(keywordId, slots, query, regions, devices, period, series);
+        return frequencyStore.SaveSeries(keyword.Id, slots, query, regions, devices, period, series, keyword);
     }
 
 
@@ -579,6 +653,7 @@ internal sealed class SeasonalityWindow : Window
         if (activeRun == null)
             return;
         args.Cancel = true;
+        closeAfterStop = true;
         activeRun.Cancel();
     }
 

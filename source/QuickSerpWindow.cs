@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
@@ -11,11 +12,14 @@ using System.Windows.Media;
 
 internal sealed class QuickSerpWindow : Window
 {
+    private const decimal LiveReferenceSecondsPerRequest = 131m / 24m;
     private readonly QuickSerpProject project;
     private readonly SimpleClientProvider provider;
     private readonly Func<Task> refresh;
     private readonly SeasonalityStore keywords;
+    private readonly QuickSerpJobStore jobs;
     private readonly HashSet<long> activeGroupIds;
+    private readonly Dictionary<QuickSerpSource, decimal> timings;
 
     private readonly ComboBox source = Choices("Яндекс XML (Search API)", "Яндекс — живая выдача");
     private readonly ComboBox operation = Choices("Собрать топ", "Проверить позиции сайта");
@@ -30,20 +34,27 @@ internal sealed class QuickSerpWindow : Window
     private readonly TextBlock estimate = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 4) };
     private readonly TextBlock status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) };
     private readonly Button run = new Button { Content = "Собрать", MinWidth = 105 };
+    private readonly Button resume = new Button { Content = "Продолжить", MinWidth = 105, Margin = new Thickness(0, 0, 6, 0) };
     private readonly Button stop = new Button { Content = "Остановить", MinWidth = 105, IsEnabled = false, Margin = new Thickness(0, 0, 6, 0) };
     private readonly StackPanel options = new StackPanel();
     private readonly FrameworkElement domainRow;
     private readonly FrameworkElement languageRow;
     private readonly FrameworkElement siteRow;
     private CancellationTokenSource running;
+    private PendingQuickSerp pending;
+    private int cachedPages;
+    private bool closeAfterStop;
 
-    internal QuickSerpWindow(SeasonalityStore keywords, QuickSerpProject project, SimpleClientProvider provider,
+    internal QuickSerpWindow(SeasonalityStore keywords, QuickSerpJobStore jobs, QuickSerpProject project, SimpleClientProvider provider,
         int[] groupIds, string groupName, Func<Task> refresh, string regionPreferences)
     {
         this.keywords = keywords;
+        this.jobs = jobs;
         this.project = project;
         this.provider = provider;
         this.refresh = refresh;
+        timings = jobs.ReadTimings();
+        LoadPending();
         region.Remember(this, regionPreferences);
         activeGroupIds = new HashSet<long>((groupIds ?? new int[0]).Select(id => (long)id));
         scope = Choices(string.IsNullOrWhiteSpace(groupName) ? "Активная группа" : "Активная: " + groupName, "Весь проект");
@@ -89,7 +100,7 @@ internal sealed class QuickSerpWindow : Window
         body.Children.Add(new StackPanel
         {
             Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
-            Children = { stop, run }
+            Children = { stop, resume, run }
         });
         Content = root;
         depth.SelectedIndex = 2;
@@ -98,12 +109,14 @@ internal sealed class QuickSerpWindow : Window
         depth.SelectionChanged += (sender, args) => UpdateEstimate();
         scope.SelectionChanged += (sender, args) => UpdateEstimate();
         run.Click += Run;
+        resume.Click += async (sender, args) => await RunJob(pending);
         stop.Click += (sender, args) => running.Cancel();
         Closing += (sender, args) =>
         {
             if (running != null)
             {
                 args.Cancel = true;
+                closeAfterStop = true;
                 running.Cancel();
             }
         };
@@ -147,102 +160,161 @@ internal sealed class QuickSerpWindow : Window
         int count = SelectedRows().Length;
         var request = Request(false);
         var culture = CultureInfo.GetCultureInfo("ru-RU");
-        estimate.Text = string.Format(culture, "Фраз: {0:N0}  •  До {1:N0} запросов  •  До {2:0.00} ₽\nТариф: {3:0} ₽ за 1000 запросов. Повторные запросы при ошибках в оценку не входят.",
-            count, (long)count * request.PageCount, request.Estimate(count), request.PricePerThousand);
+        estimate.Text = string.Format(culture, "Фраз: {0:N0}  •  До {1:N0} запросов  •  До {2:0.00} ₽\nПримерное время — {3}. Тариф: {4:0} ₽ за 1000 запросов.",
+            count, request.RequestCount(count), request.Estimate(count), EstimateTime(request.Source, request.RequestCount(count)),
+            request.PricePerThousand);
+        if (pending != null)
+        {
+            var saved = pending.Job.Request();
+            int remaining = pending.Job.Rows.Length - pending.Next;
+            long requests = Math.Max(0, saved.RequestCount(remaining) - cachedPages);
+            estimate.Text = "Прерванный сбор. Осталось фраз: " + remaining + ". До " + requests +
+                " запросов. Примерно " + EstimateTime(saved.Source, requests) + ".\nНовый сбор. " + estimate.Text;
+        }
         run.IsEnabled = count > 0 && running == null;
+        resume.Visibility = pending == null ? Visibility.Collapsed : Visibility.Visible;
+        resume.IsEnabled = pending != null && running == null;
+    }
+
+    private string EstimateTime(QuickSerpSource mode, long requests)
+    {
+        decimal seconds;
+        if (timings.TryGetValue(mode, out seconds))
+            return CollectionTime.Estimate(requests, seconds);
+        return mode == QuickSerpSource.YandexLive
+            ? CollectionTime.Estimate(requests, LiveReferenceSecondsPerRequest)
+            : CollectionTime.Estimate(requests) + " (ориентир по сбору частот)";
+    }
+
+    private void LoadPending()
+    {
+        pending = jobs.Pending();
+        cachedPages = pending == null ? 0 : jobs.CachedPageCount(pending.Job.Id);
     }
 
     private async void Run(object sender, RoutedEventArgs args)
     {
-        int completed = 0;
-        int failed = 0;
+        if (running != null)
+            return;
+        QuickSerpRequest request;
         try
         {
-            var request = Request(true);
-            var rows = SelectedRows();
-            if (rows.Length == 0)
-                return;
+            request = Request(true);
+        }
+        catch (ArgumentException error)
+        {
+            status.Text = error.Message;
+            return;
+        }
+        var rows = SelectedRows();
+        if (rows.Length == 0)
+            return;
+        if (pending != null && MessageBox.Show(this, "Заменить прерванное задание новым? Сохранённые результаты останутся в проекте.",
+            Title, MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+        var next = new PendingQuickSerp(QuickSerpJob.Create(request, rows));
+        try
+        {
+            jobs.Start(next, pending == null ? null : pending.Job.Id);
+            pending = next;
+        }
+        catch (Exception error)
+        {
+            Program.Log("XMLRiver quick SERP job creation failed type=" + error.GetType().Name);
+            status.Text = "Не удалось сохранить задание.";
+            return;
+        }
+        await RunJob(next);
+    }
+
+    private async Task RunJob(PendingQuickSerp task)
+    {
+        if (task == null || running != null)
+            return;
+        int savedBefore = task.Saved;
+        var elapsed = new Stopwatch();
+        int fetchedPages = 0;
+        bool measure = false;
+        running = new CancellationTokenSource();
+        var token = running.Token;
+        options.IsEnabled = run.IsEnabled = resume.IsEnabled = false;
+        stop.IsEnabled = true;
+        status.Text = "Сбор начат…";
+        IProgress<int> progress = new Progress<int>(saved => status.Text = "Сохранено фраз: " + saved + " из " + task.Job.Rows.Length);
+        try
+        {
             var client = provider.Client;
-            running = new CancellationTokenSource();
-            var token = running.Token;
-            options.IsEnabled = run.IsEnabled = false;
-            stop.IsEnabled = true;
-            status.Text = "Сбор начат…";
-            var progress = new Progress<string>(message => status.Text = message);
             await Task.Run(() =>
             {
                 using (var parsing = project.Open())
                 {
-                    var write = project.Writer(parsing, request.TargetHost != null);
-                    for (int i = 0; i < rows.Length; i += 2)
+                    var write = project.Writer(parsing, task.Job.TargetHost != null);
+                    elapsed.Start();
+                    try
                     {
-                        token.ThrowIfCancellationRequested();
-                        var batch = rows.Skip(i).Take(2).Select(row => Task.Run(() =>
+                        QuickSerpJobRunner.Collect(jobs, task, keywords.IsCurrentKeyword, write, (request, query, page, cancellation) =>
                         {
-                            try { return QuickSerpResult.Collect(request, row.Phrase, client.FetchSerpPage, token); }
-                            catch (ProviderException error)
-                            {
-                                if (error.Code != 2)
-                                    throw;
-                                return null;
-                            }
-                        }, token)).ToArray();
-                        Task.WhenAll(batch).GetAwaiter().GetResult();
-                        for (int j = 0; j < batch.Length; j++)
-                        {
-                            token.ThrowIfCancellationRequested();
-                            var result = batch[j].Result;
-                            if (result == null)
-                            {
-                                failed++;
-                                continue;
-                            }
-                            write(rows[i + j], result);
-                            completed++;
-                        }
-                        ((IProgress<string>)progress).Report("Сохранено фраз: " + completed + " из " + rows.Length);
+                            var result = client.FetchSerpPage(request, query, page, cancellation);
+                            Interlocked.Increment(ref fetchedPages);
+                            return result;
+                        }, progress.Report, token);
+                    }
+                    finally
+                    {
+                        elapsed.Stop();
                     }
                 }
             }, token);
-            status.Text = "Сохранено фраз: " + completed + (failed == 0 ? "." : ". Пустых запросов: " + failed + ".");
+            measure = true;
+            status.Text = "Сохранено фраз: " + task.Saved + (task.Failed == 0 ? "." : ". Пропущено фраз: " + task.Failed + ".");
         }
         catch (OperationCanceledException)
         {
-            status.Text = "Сбор остановлен. Сохранено фраз: " + completed + ".";
-        }
-        catch (ArgumentException error)
-        {
-            status.Text = running == null ? error.Message : "Сбор прерван. Сохранено фраз: " + completed + ".";
+            measure = true;
+            status.Text = "Сбор остановлен. Сохранено фраз: " + task.Saved + ".";
         }
         catch (ProviderException error)
         {
-            status.Text = "XMLRiver вернул ошибку " + error.Code + ". Сохранено фраз: " + completed + ".";
+            status.Text = "XMLRiver вернул ошибку " + error.Code + ". Сохранено фраз: " + task.Saved + ".";
         }
         catch (Exception error)
         {
             Program.Log("XMLRiver quick SERP stopped type=" + error.GetType().Name);
-            status.Text = "Сбор прерван (" + error.GetType().Name + "). Сохранено фраз: " + completed + ".";
+            status.Text = "Сбор прерван (" + error.GetType().Name + "). Сохранено фраз: " + task.Saved + ".";
         }
-        if (running != null)
-        {
-            try
-            {
-                if (completed > 0)
-                    await refresh();
-            }
-            catch (Exception error)
-            {
-                Program.Log("XMLRiver quick SERP refresh failed type=" + error.GetType().Name);
-            }
-            finally
-            {
-                running.Dispose();
-                running = null;
-            }
-        }
-        options.IsEnabled = true;
         stop.IsEnabled = false;
+        if (measure && fetchedPages >= 4 && elapsed.Elapsed.TotalSeconds >= 1)
+            RememberTiming(task.Job.Source, (decimal)elapsed.Elapsed.TotalSeconds / fetchedPages);
+        try
+        {
+            LoadPending();
+            if (task.Saved > savedBefore)
+                await refresh();
+        }
+        catch (Exception error)
+        {
+            Program.Log("XMLRiver quick SERP refresh failed type=" + error.GetType().Name);
+            status.Text += " Не удалось обновить данные окна.";
+        }
+        finally
+        {
+            running.Dispose();
+            running = null;
+            options.IsEnabled = true;
+        }
+        if (closeAfterStop)
+        {
+            Close();
+            return;
+        }
         UpdateEstimate();
+    }
+
+    private void RememberTiming(QuickSerpSource mode, decimal seconds)
+    {
+        timings[mode] = seconds;
+        try { jobs.SaveTiming(mode, seconds); }
+        catch (Exception error) { Program.Log("XMLRiver quick SERP timing write failed type=" + error.GetType().Name); }
     }
 
     private static ComboBox Choices(params object[] entries)

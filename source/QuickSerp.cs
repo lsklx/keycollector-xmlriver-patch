@@ -56,7 +56,8 @@ internal sealed class QuickSerpRequest
     public int PageSize { get { return Source == QuickSerpSource.YandexXml ? Depth : 10; } }
     public int PageCount { get { return (Depth + PageSize - 1) / PageSize; } }
     public decimal PricePerThousand { get { return Source == QuickSerpSource.YandexXml ? 28m : 25m; } }
-    public decimal Estimate(long phrases) { return phrases * PageCount * PricePerThousand / 1000m; }
+    internal long RequestCount(long phrases) { return phrases * PageCount; }
+    public decimal Estimate(long phrases) { return RequestCount(phrases) * PricePerThousand / 1000m; }
 
     public Uri BuildUri(string savedUrl, string phrase, int pageIndex)
     {
@@ -133,7 +134,7 @@ internal sealed class QuickSerpPage
     public readonly int Slots;
     public readonly long? DocsCount;
 
-    private QuickSerpPage(QuickSerpItem[] items, int slots, long? docsCount)
+    internal QuickSerpPage(QuickSerpItem[] items, int slots, long? docsCount)
     {
         Items = items;
         Slots = slots;

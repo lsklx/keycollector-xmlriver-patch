@@ -79,7 +79,7 @@ public sealed class NativeWordstatModule : AModule
 		{
 			get
 			{
-				return "1.3-alpha";
+				return "1.3";
 			}
 		}
 	}
@@ -97,6 +97,8 @@ public sealed class NativeWordstatModule : AModule
     private SeasonalityPanel seasonalityPanel;
     private bool seasonalityPanelRestored;
     private XmlRiverFrequencyColumns frequencyColumns;
+    private readonly ProjectToolWindows frequencyWindows = new ProjectToolWindows();
+    private readonly ProjectToolWindows serpWindows = new ProjectToolWindows();
 
 	public override string Name
 	{
@@ -136,6 +138,28 @@ public sealed class NativeWordstatModule : AModule
 		Bind();
 		ScheduleMenuAttachment();
 	}
+
+    public override void OnBeforeProjectClosed(IProject project)
+    {
+        base.OnBeforeProjectClosed(project);
+        var manager = project == null ? null : project.ProjectManager;
+        if (manager == null)
+            return;
+        if (ReferenceEquals(activeProject, manager))
+            activeProject = null;
+        var current = Application.Current;
+        if (current == null || current.Dispatcher.HasShutdownStarted)
+            return;
+        Action close = () =>
+        {
+            frequencyWindows.Close(manager);
+            serpWindows.Close(manager);
+        };
+        if (current.Dispatcher.CheckAccess())
+            close();
+        else
+            current.Dispatcher.BeginInvoke(close, DispatcherPriority.Send);
+    }
 
     public override void InitializeProjectStructure(IProjectManager projectManager)
     {
@@ -237,22 +261,23 @@ public sealed class NativeWordstatModule : AModule
 
     private void ShowWordstatWindow()
     {
-        if (activeProject == null || clientProvider == null)
+        var project = activeProject;
+        if (project == null || clientProvider == null)
         {
             MessageBox.Show("Открой проект Key Collector.", ExistingXmlRiverMenu.Caption);
             return;
         }
         try
         {
-            var groupManager = activeProject.KeywordGroupManager;
+            if (frequencyWindows.TryActivate(project))
+                return;
+            var groupManager = project.KeywordGroupManager;
             var group = groupManager.ActiveKeywordGroup as KeywordGroup;
-            var window = new SeasonalityWindow(activeProject, clientProvider,
-                frequencyColumns == null ? (Func<Task>)null : RefreshFrequencies, groupManager.GetActiveKeywordGroupIds(),
+            var window = new SeasonalityWindow(project, clientProvider,
+                frequencyColumns == null ? (Func<Task>)null : () => RefreshFrequencies(project), groupManager.GetActiveKeywordGroupIds(),
                 group == null ? null : group.Header, RegionPreferences("seasonality"),
-                () => { if (seasonalityPanel != null) seasonalityPanel.Refresh(); });
-            if (Application.Current.MainWindow != null)
-                window.Owner = Application.Current.MainWindow;
-            window.ShowDialog();
+                () => { if (ReferenceEquals(activeProject, project) && seasonalityPanel != null) seasonalityPanel.Refresh(); });
+            frequencyWindows.Show(project, window, Application.Current.MainWindow);
         }
         catch (Exception error)
         {
@@ -355,13 +380,16 @@ public sealed class NativeWordstatModule : AModule
 
     private void ShowQuickSerpWindow()
     {
-        if (activeProject == null || clientProvider == null)
+        var project = activeProject;
+        if (project == null || clientProvider == null)
         {
             MessageBox.Show("Открой проект Key Collector.", "XMLRiver");
             return;
         }
         try
         {
+            if (serpWindows.TryActivate(project))
+                return;
             var modules = Kernel.Get<IModuleController>().AttachedModules;
             var kernelProperty = typeof(AModule).GetProperty("Kernel", BindingFlags.Instance | BindingFlags.NonPublic);
             var kernels = new[] { Kernel }.Concat(modules
@@ -375,15 +403,13 @@ public sealed class NativeWordstatModule : AModule
                 !engines.TryGetProjectSearchEngineInfo("Yandex", out engine) ||
                 !(engine is ISERPDataSupportedSearchEngineInfo) || !(engine is ISERPPositionSupportedSearchEngineInfo))
                 throw new InvalidOperationException("Native Yandex SERP services unavailable.");
-            var store = new QuickSerpProject(activeProject, parsing, serp, engine);
-            var groups = activeProject.KeywordGroupManager;
+            var store = new QuickSerpProject(project, parsing, serp, engine);
+            var groups = project.KeywordGroupManager;
             var group = groups.ActiveKeywordGroup as KeywordGroup;
-            var window = new QuickSerpWindow(new SeasonalityStore(activeProject), store, clientProvider,
-                groups.GetActiveKeywordGroupIds(), group == null ? null : group.Header, RefreshFrequencies,
+            var window = new QuickSerpWindow(new SeasonalityStore(project), new QuickSerpJobStore(project), store, clientProvider,
+                groups.GetActiveKeywordGroupIds(), group == null ? null : group.Header, () => RefreshFrequencies(project),
                 RegionPreferences("quick-serp"));
-            if (Application.Current.MainWindow != null)
-                window.Owner = Application.Current.MainWindow;
-            window.ShowDialog();
+            serpWindows.Show(project, window, Application.Current.MainWindow);
         }
         catch (Exception error)
         {
@@ -408,9 +434,11 @@ public sealed class NativeWordstatModule : AModule
         return Path.Combine(KCEnvironment.KCAppDataFolder, "XMLRiverNew", "preferences", window + "-region.txt");
     }
 
-    private Task RefreshFrequencies()
+    private Task RefreshFrequencies(IProjectManager project)
     {
-        var group = activeProject.KeywordGroupManager.ActiveKeywordGroup;
+        if (!ReferenceEquals(activeProject, project))
+            return Task.FromResult(false);
+        var group = project.KeywordGroupManager.ActiveKeywordGroup;
         var manager = group == null ? null : group.KeywordManager;
         return manager == null || !manager.IsDataSourceInitialized
             ? Task.FromResult(false)

@@ -14,7 +14,7 @@ internal sealed class SeasonalityPeriod
     public readonly DateTime Start;
     public readonly DateTime End;
 
-    public SeasonalityPeriod(string grouping, DateTime start, DateTime end)
+    public SeasonalityPeriod(string grouping, DateTime start, DateTime end, bool allowHistoricalDays = false)
     {
         Grouping = grouping;
         Start = start.Date;
@@ -35,12 +35,23 @@ internal sealed class SeasonalityPeriod
             case "day":
                 if ((End - Start).Days < 2)
                     throw new ArgumentException("Для дней выбери минимум три дня.");
-                if (Start < DateTime.UtcNow.AddHours(3).Date.AddDays(-60))
+                if (!allowHistoricalDays && Start < DateTime.UtcNow.AddHours(3).Date.AddDays(-60))
                     throw new ArgumentException("Подневная динамика доступна за последние 60 дней.");
                 break;
             default:
                 throw new ArgumentException("Неизвестная группировка.");
         }
+    }
+
+    internal SeasonalityPeriod AvailableForRequest(DateTime today)
+    {
+        DateTime oldest = today.Date.AddDays(-60);
+        if (Grouping != "day" || Start >= oldest)
+            return this;
+        if (End < oldest)
+            return null;
+        return new SeasonalityPeriod("day", oldest, End < oldest.AddDays(2) ? oldest.AddDays(2) : End,
+            allowHistoricalDays: true);
     }
 
     public IEnumerable<DateTime> Dates()
@@ -89,7 +100,7 @@ internal sealed class SeasonalitySeries
     public readonly IDictionary<string, long> Values;
     public readonly int PreviousMonth;
 
-    private SeasonalitySeries(IDictionary<string, long> values, int previousMonth)
+    internal SeasonalitySeries(IDictionary<string, long> values, int previousMonth)
     {
         Values = values;
         PreviousMonth = previousMonth;
@@ -176,6 +187,15 @@ internal sealed class SeasonalitySeries
     {
         return new SeasonalitySeries(values, PreviousMonth);
     }
+
+    internal SeasonalitySeries Within(SeasonalityPeriod period)
+    {
+        string first = DateKey(period.Start);
+        string last = DateKey(period.End);
+        var points = Values.Where(point => string.CompareOrdinal(point.Key, first) >= 0 &&
+            string.CompareOrdinal(point.Key, last) <= 0);
+        return new SeasonalitySeries(points.ToDictionary(point => point.Key, point => point.Value), PreviousMonth);
+    }
 }
 
 internal sealed class SeasonalityKeyword
@@ -252,7 +272,7 @@ internal sealed class SavedSeasonality
     {
         var period = new SeasonalityPeriod(Grouping,
             DateTime.ParseExact(Start, "yyyy-MM-dd", CultureInfo.InvariantCulture),
-            DateTime.ParseExact(End, "yyyy-MM-dd", CultureInfo.InvariantCulture));
+            DateTime.ParseExact(End, "yyyy-MM-dd", CultureInfo.InvariantCulture), allowHistoricalDays: true);
         return period.Dates().Select(date =>
         {
             string key = SeasonalitySeries.DateKey(date);
@@ -271,11 +291,17 @@ internal sealed class SeasonalityPoint
 
 internal sealed class SeasonalityRun
 {
-    public readonly string Id = Guid.NewGuid().ToString("N");
-    public readonly string StartedAt = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+    public readonly string Id;
+    public readonly string StartedAt;
+
+    internal SeasonalityRun(string id = null, string startedAt = null)
+    {
+        Id = id ?? Guid.NewGuid().ToString("N");
+        StartedAt = startedAt ?? DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+    }
 }
 
-internal sealed class SeasonalityStore
+internal sealed partial class SeasonalityStore
 {
     private readonly IProjectManager project;
 
@@ -334,7 +360,21 @@ ORDER BY g.Header,k.Id";
         return keywords;
     }
 
-    public SeasonalityRun BeginRun()
+    internal bool IsCurrentKeyword(SeasonalityKeyword keyword)
+    {
+        using (var connection = project.SQLProjectHelper.GetSyncConnection())
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = @"SELECT 1 FROM Keywords k JOIN KeywordGroups g ON g.Id=k.GroupId
+WHERE k.Id=@id AND k.KeyText=@phrase AND k.GroupId=@group AND k.IsLocked=0 AND g.IsRemoved=0 AND g.IsTrashBin=0";
+            Parameter(command, "@id", keyword.Id);
+            Parameter(command, "@phrase", keyword.Phrase);
+            Parameter(command, "@group", keyword.GroupId);
+            return command.ExecuteScalar() != null;
+        }
+    }
+
+    public SeasonalityRun BeginRun(string id = null, string startedAt = null)
     {
         using (var connection = project.SQLProjectHelper.GetSyncConnection())
         using (var create = connection.CreateCommand())
@@ -347,7 +387,24 @@ Regions TEXT NOT NULL, Devices TEXT NOT NULL, Series TEXT NOT NULL, Total INTEGE
 PRIMARY KEY(KeywordId,RunId,Mask))";
             create.ExecuteNonQuery();
         }
-        return new SeasonalityRun();
+        return new SeasonalityRun(id, startedAt);
+    }
+
+    internal SeasonalitySeries ReadRunSeries(string id, SeasonalityKeyword keyword, string mask)
+    {
+        using (var connection = project.SQLProjectHelper.GetSyncConnection())
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = @"SELECT h.Series FROM Module_XMLRiverNew_SeasonalityHistory h
+JOIN Keywords k ON k.Id=h.KeywordId WHERE h.RunId=@run AND h.KeywordId=@id AND h.Mask=@mask
+AND k.KeyText=@phrase AND k.IsLocked=0";
+            Parameter(command, "@run", id);
+            Parameter(command, "@id", keyword.Id);
+            Parameter(command, "@mask", mask);
+            Parameter(command, "@phrase", keyword.Phrase);
+            var data = command.ExecuteScalar() as string;
+            return data == null ? null : new SeasonalitySeries(WordstatData.Json().Deserialize<Dictionary<string, long>>(data), 0);
+        }
     }
 
     public bool Save(SeasonalityRun run, SeasonalityKeyword keyword, string mask, string query,
@@ -358,13 +415,15 @@ PRIMARY KEY(KeywordId,RunId,Mask))";
         {
             save.CommandText = @"INSERT OR IGNORE INTO Module_XMLRiverNew_SeasonalityHistory
 (RunId,CollectedAt,KeywordId,Mask,Query,Grouping,StartDate,EndDate,Regions,Devices,Series,Total,ExpectedCount)
-SELECT @run,@collected,Id,@mask,@query,@grouping,@start,@end,@regions,@devices,@series,@total,@expected
-FROM Keywords WHERE Id=@id AND KeyText=@phrase AND IsLocked=0";
+SELECT @run,@collected,k.Id,@mask,@query,@grouping,@start,@end,@regions,@devices,@series,@total,@expected
+FROM Keywords k JOIN KeywordGroups g ON g.Id=k.GroupId
+WHERE k.Id=@id AND k.KeyText=@phrase AND k.GroupId=@group AND k.IsLocked=0 AND g.IsRemoved=0 AND g.IsTrashBin=0";
             int expected = period.Dates().Count();
             Parameter(save, "@run", run.Id);
             Parameter(save, "@collected", run.StartedAt);
             Parameter(save, "@id", keyword.Id);
             Parameter(save, "@phrase", keyword.Phrase);
+            Parameter(save, "@group", keyword.GroupId);
             Parameter(save, "@mask", mask);
             Parameter(save, "@query", query);
             Parameter(save, "@grouping", period.Grouping);
