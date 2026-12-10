@@ -123,7 +123,7 @@ internal sealed class QuickSerpWindow : Window
 
     private SeasonalityKeyword[] SelectedRows()
     {
-        return keywords.Marked().Where(row => scope.SelectedIndex == 1 || activeGroupIds.Contains(row.GroupId)).ToArray();
+        return keywords.Keywords().Where(row => scope.SelectedIndex == 1 || activeGroupIds.Contains(row.GroupId)).ToArray();
     }
 
     private QuickSerpRequest Request(bool start)

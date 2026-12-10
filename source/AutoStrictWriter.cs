@@ -13,6 +13,7 @@ public sealed class AutoStrictWriter : IExternalDataProjectWriter
 	private readonly IProjectManager project;
 
 	private readonly IExternalDataProjectWriter inner;
+	private readonly XmlRiverFrequencyStore frequencies;
 
 	private readonly Func<string, string, string, CancellationToken, int> fetch;
 
@@ -28,6 +29,7 @@ public sealed class AutoStrictWriter : IExternalDataProjectWriter
 	{
 		this.project = project;
 		this.inner = inner;
+		frequencies = new XmlRiverFrequencyStore(project);
 		this.fetch = fetch;
 		this.scope = scope;
 		this.token = token;
@@ -37,13 +39,21 @@ public sealed class AutoStrictWriter : IExternalDataProjectWriter
 	{
 		token.ThrowIfCancellationRequested();
 		KeywordData[] array = data.ToArray();
-		inner.Write(array, fields);
+		var nativeFields = fields.Where(field => !IsWordstatField(field)).ToArray();
+		if (nativeFields.Length != 0)
+		{
+			inner.Write(array.Where(row => row.Data != null)
+				.Select(row => new KeywordData { KeywordId = row.KeywordId, Data = row.Data.Where(field => !IsWordstatField(field)).ToArray() })
+				.Where(row => row.Data.Length != 0), nativeFields);
+		}
 		lock (sync)
 		{
 			KeywordData[] array2 = array;
 			foreach (KeywordData keywordData in array2)
 			{
-				if (keywordData.Data == null || !keywordData.Data.Any((IExternalFieldData f) => f.DbTableName == "Module_YandexWordstat" && f.DbColumnName == "BaseFrequency" && f.Value != null) || completed.Contains(keywordData.KeywordId))
+				var baseField = keywordData.Data == null ? null : keywordData.Data.FirstOrDefault(field =>
+					IsWordstatField(field) && field.DbColumnName == "BaseFrequency" && field.Value != null && field.Value != DBNull.Value);
+				if (baseField == null || completed.Contains(keywordData.KeywordId))
 				{
 					continue;
 				}
@@ -76,23 +86,15 @@ public sealed class AutoStrictWriter : IExternalDataProjectWriter
 					IL_0161:
 					string arg2 = SimpleReflection.StrictQuery(phrase);
 					string[] array3 = scope(arg);
+					var month = XmlRiverFrequencyStore.CurrentMonth().AddMonths(-1);
+					frequencies.SaveMonth(keywordData.KeywordId, 0, phrase, array3[0], array3[1], month, Convert.ToInt32(baseField.Value));
 					int num = fetch(arg2, array3[0], array3[1], token);
 					if (num < 0)
 					{
 						throw new InvalidDataException("Negative frequency");
 					}
 					token.ThrowIfCancellationRequested();
-					ExternalFieldData externalFieldData = new ExternalFieldData("Module_YandexWordstat", "QuotePointFrequency");
-					externalFieldData.Value = num;
-					ExternalFieldData externalFieldData2 = externalFieldData;
-					inner.Write(new KeywordData[1]
-					{
-						new KeywordData
-						{
-							KeywordId = keywordData.KeywordId,
-							Data = new IExternalFieldData[1] { externalFieldData2 }
-						}
-					}, new IExternalFieldData[1] { externalFieldData2 });
+					frequencies.SaveMonth(keywordData.KeywordId, 2, arg2, array3[0], array3[1], month, num);
 					completed.Add(keywordData.KeywordId);
 					Program.Log("automatic strict frequency saved keywordId=" + keywordData.KeywordId);
 				}
@@ -106,5 +108,10 @@ public sealed class AutoStrictWriter : IExternalDataProjectWriter
 				}
 			}
 		}
+	}
+
+	private static bool IsWordstatField(IExternalFieldData field)
+	{
+		return field.DbTableName == "Module_YandexWordstat";
 	}
 }

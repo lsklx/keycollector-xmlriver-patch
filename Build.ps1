@@ -29,7 +29,8 @@ $out = Join-Path $PSScriptRoot 'build'
 [IO.Directory]::CreateDirectory($out) | Out-Null
 $programReferences = @(
     'KeyCollector.ModuleBase', 'Castle.Core', 'KeyCollector.ModuleBase.Parsing', 'Ninject', 'Prism',
-    'InfragisticsWPF4.Ribbon.v21.2', 'InfragisticsWPF4.DockManager.v21.2', 'InfragisticsWPF4.v21.2', 'Prism.Wpf', 'KeyCollector.Core', 'KeyCollector.SQL'
+    'InfragisticsWPF4.Ribbon.v21.2', 'InfragisticsWPF4.DockManager.v21.2', 'InfragisticsWPF4.DataPresenter.v21.2',
+    'InfragisticsWPF4.v21.2', 'Prism.Wpf', 'KeyCollector.Core', 'KeyCollector.SQL'
 ) | ForEach-Object { Join-Path $program ('Common\' + $_ + '.dll') }
 $frameworkReferences = @(
     'System.Web.Extensions.dll', 'System.Web.dll', 'System.Data.dll', 'System.Core.dll', 'System.Xaml.dll', 'System.Xml.Linq.dll',

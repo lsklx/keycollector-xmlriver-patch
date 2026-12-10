@@ -10,7 +10,7 @@ public sealed class ExistingKeywordQueueCompatibility : IInterceptor
 		if (call.Method.Name == "CreateStatisticsParsingTask" && call.Arguments.Length == 6 && call.Arguments[0] != null && call.Arguments[0].GetType().FullName == "KeyCollector.Module.XMLRiver.Tasks.KeywordDashboard.KeywordDashboardParsingTask" && (bool)call.Arguments[2])
 		{
 			string[] array = call.Arguments[4] as string[];
-			string[] array2 = ExistingKeywordRowCollector.Fields.Select(field => "Module_YandexWordstat." + field).ToArray();
+			string[] array2 = XmlRiverFrequencyStore.MonthFields.Select(field => XmlRiverFrequencyStore.Table + "." + field).ToArray();
 			if (array == null || !array.SequenceEqual(array2))
 			{
 				call.Arguments[4] = array2;

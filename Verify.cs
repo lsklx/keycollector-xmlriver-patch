@@ -10,11 +10,17 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Castle.DynamicProxy;
+using Infragistics.Windows.DataPresenter;
 using KeyCollector.Project;
+using KeyCollector.Providers;
+using KeyCollector.Providers.Model;
+using KeyCollector.Services;
 using KeyCollector.SQL;
 
 internal static class Verify
@@ -89,10 +95,6 @@ internal static class Verify
             !SeasonalityMasks.SupportsDynamics("[!станок !резка]", "week") &&
             SeasonalityMasks.SupportsDynamics("[!станок !резка]", "day"), "limit advanced operators to daily history");
         var daily = new SeasonalityPeriod("day", today.AddDays(-3), today.AddDays(-1));
-        Assert(SeasonalityMasks.CanUpdateFrequencyFromDynamics(0, annual) &&
-            Enumerable.Range(1, 3).All(index => !SeasonalityMasks.CanUpdateFrequencyFromDynamics(index, annual)) &&
-            Enumerable.Range(0, 4).All(index => SeasonalityMasks.CanUpdateFrequencyFromDynamics(index, daily)),
-            "yearly seasonality must never overwrite exact frequency columns");
         string url = "https://xmlriver.com/wordstat/new/json?user=fixture-user&key=fixture-key";
         CheckQuickSerp(url);
         Uri request = XmlRiverClient.BuildSeasonalityUri(url, ordered + " &", "213,2", "desktop", annual);
@@ -155,8 +157,18 @@ INSERT INTO Module_YandexWordstat VALUES(5,0,2,1,NULL),(9,2,2,2,2);";
             var helper = generator.CreateInterfaceProxyWithoutTarget<ISQLProjectHelper>(new Stub("GetSyncConnection", () => open()));
             var project = generator.CreateInterfaceProxyWithoutTarget<IProjectManager>(new Stub("get_SQLProjectHelper", () => helper));
             var store = new SeasonalityStore(project);
+            var frequencies = new XmlRiverFrequencyStore(project);
+            frequencies.Initialize();
+            VerifyRollingFrequency(open, frequencies, project);
+            var lastMonth = XmlRiverFrequencyStore.CurrentMonth().AddMonths(-1);
+            for (int slot = 0; slot < 4; slot++)
+            {
+                if (slot != 3)
+                    frequencies.SaveMonth(5, slot, "fixture", "", "", lastMonth, slot == 0 ? 0 : 1);
+                frequencies.SaveMonth(9, slot, "fixture", "", "", lastMonth, 2);
+            }
             Assert(store.Read().Count == 0, "project without history");
-            var marked = store.Marked();
+            var marked = store.Keywords();
             var keyword = marked.Single(row => row.GroupId == 1);
             Assert(marked.Count == 2 && keyword.Id == 5, "marked rows only");
             var missing = store.WithMissingFrequencies();
@@ -200,14 +212,155 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
             Assert(SavedSeasonality.CombinedLatest(bothComplete, 2).Single().Total == 132,
                 "sum full histories despite a different region order");
             Assert(!SavedSeasonality.CombinedLatest(history, 3).Any(), "avoid partial selection totals");
+            var days = daily.Dates().ToArray();
+            var oldDays = DailySeries(daily, days[0], 5, days[1], 6);
+            int partialTotal;
+            Assert(oldDays.TryFrequencyFor(daily, out partialTotal, true) && partialTotal == 11 &&
+                !oldDays.TryFrequencyFor(daily, out partialTotal), "opt in to writing a partial daily sum");
+            string mask = SeasonalityMasks.Defaults[3];
+            var dailyRun = store.BeginRun();
+            Assert(store.Save(dailyRun, keyword, mask, ordered, daily, "213", "desktop", oldDays), "save initial partial daily history");
+            var newDays = DailySeries(daily, days[0], 0, days[2], 7);
+            var completed = store.CompleteFromHistory(keyword, mask, ordered, daily, "213", "desktop", newDays);
+            Assert(completed.FrequencyFor(daily) == 13 && completed.Values[SeasonalitySeries.DateKey(days[0])] == 0,
+                "fill missing days from history and use the fresh value for duplicate dates");
+            Assert(!store.CompleteFromHistory(keyword, mask, ordered, daily, "2", "desktop", newDays)
+                .TryFrequencyFor(daily, out partialTotal), "keep archives for different regions separate");
             VerifyEstimate(new SeasonalityWindow(project, null, activeGroupIds: new[] { 1 }, activeGroupName: "QA"));
-            VerifyEstimate(new SeasonalityWindow(project, null, true, activeGroupIds: new[] { 1 }, activeGroupName: "QA"));
             var emptyGroup = new SeasonalityWindow(project, null, activeGroupIds: new[] { 4 }, activeGroupName: "Без отметок");
             var emptyControls = DialogControls(emptyGroup);
             Assert(emptyControls.Children.OfType<TextBlock>().Single().Text.Contains("Запросов к XMLRiver: до 0. Стоимость: до 0 ₽"),
                 "empty active group does not include other groups");
             emptyGroup.Close();
         }
+    }
+
+    private static void VerifyRollingFrequency(Func<DbConnectionProxy> open, XmlRiverFrequencyStore frequencies,
+        IProjectManager project)
+    {
+        const string query = "точная тестовая фраза";
+        const long id = 8;
+        frequencies.SaveMonth(id, 2, query, "213", "desktop", new DateTime(2026, 1, 1), 10);
+        frequencies.SaveMonth(id, 2, query, "213", "desktop", new DateTime(2026, 12, 1), 20);
+        frequencies.SaveDays(id, new[] { 2 }, query, "213", "desktop",
+            new Dictionary<string, long> { { "2027-01-01", 1 }, { "2027-01-02", 4 } });
+        frequencies.SaveDays(id, new[] { 2 }, query, "213", "desktop",
+            new Dictionary<string, long> { { "2027-01-01", 2 }, { "2027-01-03", 2 } });
+        var previousMonth = XmlRiverFrequencyStore.CurrentMonth().AddMonths(-1);
+        frequencies.SaveMonth(9, 3, query, "213", "desktop", previousMonth, 37);
+        VerifyFrequencyGrid(project, frequencies, previousMonth);
+        using (var connection = open())
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT XRMonthMask,XRYearMask,XRYearMaskDays FROM " +
+                XmlRiverFrequencyStore.Table + " WHERE KeywordId=9";
+            using (var reader = command.ExecuteReader())
+                Assert(reader.Read() && reader.GetInt64(0) == 38 && reader.GetInt64(1) == 38 &&
+                    reader.GetInt64(2) == DateTime.DaysInMonth(previousMonth.Year, previousMonth.Month),
+                    "the native grid table contains the stored month, year and coverage for the custom mask");
+            command.CommandText = "SELECT XRMonthExact,XRYearExact,XRYearExactDays FROM (" +
+                XmlRiverFrequencyStore.Projection("'2027-01-01'") + ") WHERE KeywordId=8";
+            using (var reader = command.ExecuteReader())
+                Assert(reader.Read() && reader.GetInt64(0) == 20 && reader.GetInt64(1) == 30 && reader.GetInt64(2) == 62,
+                    "December frequency and yearly projection before January closes");
+            command.CommandText = "SELECT XRMonthExact,XRYearExact,XRYearExactDays FROM (" +
+                XmlRiverFrequencyStore.Projection("'2027-02-01'") + ") WHERE KeywordId=8";
+            using (var reader = command.ExecuteReader())
+            {
+                Assert(reader.Read() && reader.GetInt64(0) == 8 && reader.GetInt64(1) == 28 && reader.GetInt64(2) == 34,
+                    "new January replaces old January and duplicate day values are updated");
+                var generator = new ProxyGenerator();
+                var row = new KeywordItem(generator.CreateInterfaceProxyWithoutTarget<IKeywordsManager>(),
+                    generator.CreateInterfaceProxyWithoutTarget<IRowColorProvider>(),
+                    generator.CreateInterfaceProxyWithoutTarget<ICellColorProvider>(), 16, 8, 1, 0, DateTime.Today);
+                var provider = new XmlRiverFrequencyColumns("Verify", 3);
+                var indexes = Enumerable.Range(0, reader.FieldCount).ToDictionary(reader.GetName);
+                Assert(provider.PrepareReading(indexes), "recognize XMLRiver columns in the grid query");
+                provider.FillModuleSpecificKeywordData(reader, indexes, row);
+                var cell = new TextBlock();
+                cell.SetBinding(TextBlock.TextProperty, new Binding("[3].XRYearExact") { Source = row });
+                Assert(cell.Text == "28", "display the persisted year frequency through the native keyword item");
+                var previous = new KeyCollector.Models.FieldLabel("XMLRiver Своя маска · месяц",
+                    "XMLRiver Своя маска · месяц");
+                var current = new KeyCollector.Models.FieldLabel("[\"!\"] · месяц",
+                    "[\"!\"] · месяц", "Frequency", "file:///frequency.png");
+                Assert(XmlRiverFrequencyColumns.UpdateLabel(previous, current, "XRMonthMask") &&
+                    previous.Header == current.Header && previous.FullHeader == current.FullHeader &&
+                    previous.IconPath == current.IconPath, "migrate a saved XMLRiver label and icon");
+                previous.Header = "XMLRiver [\"!\"] · месяц";
+                Assert(XmlRiverFrequencyColumns.UpdateLabel(previous, current, "XRMonthMask") &&
+                    previous.Header == current.Header, "remove the XMLRiver prefix from the previous default label");
+                previous.Header = "Мой заголовок";
+                Assert(!XmlRiverFrequencyColumns.UpdateLabel(previous, current, "XRMonthMask") &&
+                    previous.Header == "Мой заголовок", "preserve a user-edited header");
+            }
+        }
+    }
+
+    private static void VerifyFrequencyGrid(IProjectManager project, XmlRiverFrequencyStore frequencies, DateTime month)
+    {
+        var generator = new ProxyGenerator();
+        var keyword = new KeywordItem(generator.CreateInterfaceProxyWithoutTarget<IKeywordsManager>(
+            new Stub("get_ProjectManager", () => project)), generator.CreateInterfaceProxyWithoutTarget<IRowColorProvider>(),
+            generator.CreateInterfaceProxyWithoutTarget<ICellColorProvider>(), 26, 9, 1, 0, DateTime.Today);
+        var values = new FrequencyGridValues(new[] { "XRMonthMask" });
+        var table = new XamDataGrid();
+        table.FieldLayoutSettings.AutoGenerateFields = false;
+        var layout = new FieldLayout();
+        var field = new Field
+        {
+            Name = "XRMonthMask",
+            DataType = typeof(long?),
+            BindingType = BindingType.UseAlternateBinding,
+            AlternateBinding = values.Bind(0)
+        };
+        layout.Fields.Add(field);
+        table.FieldLayouts.Add(layout);
+        table.DataSource = new[] { keyword };
+        var window = new Window { Width = 260, Height = 145, ShowActivated = false, Content = table };
+        window.Show();
+        try
+        {
+            values.SetProject(project);
+            VerifyGridCell(table, keyword, "XRMonthMask", 37L);
+            frequencies.SaveMonth(9, 3, "точная тестовая фраза", "213", "desktop", month, 38);
+            VerifyGridCell(table, keyword, "XRMonthMask", 38L);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private static void VerifyGridCell(XamDataGrid table, KeywordItem keyword, string column, long expected)
+    {
+        var frame = new DispatcherFrame();
+        var timeout = DateTime.UtcNow.AddSeconds(4);
+        object observed = null;
+        var check = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        check.Tick += (sender, args) =>
+        {
+            var record = table.GetRecordFromDataItem(keyword, false);
+            observed = record == null ? null : record.Cells[column].Value;
+            if (Equals(observed, expected) || DateTime.UtcNow >= timeout)
+                frame.Continue = false;
+        };
+        check.Start();
+        Dispatcher.PushFrame(frame);
+        check.Stop();
+        Assert(Equals(observed, expected), "actual XamDataGrid cell should display stored frequency " + expected);
+    }
+
+    private static SeasonalitySeries DailySeries(SeasonalityPeriod period, DateTime first, int firstCount, DateTime second, int secondCount)
+    {
+        var dates = new[] { first, second };
+        var counts = new[] { firstCount, secondCount };
+        var points = dates.Select((date, index) => new
+        {
+            startTimestamp = (long)(date.AddHours(-3) - new DateTime(1970, 1, 1)).TotalMilliseconds,
+            absoluteValue = counts[index]
+        });
+        return SeasonalitySeries.Parse(WordstatData.Json().Serialize(new { totalValue = 11, graph = new { tableData = points } }), period);
     }
 
     private static void VerifySeasonalityChart()
@@ -357,39 +510,53 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
         }
         var controls = DialogControls(window);
         var status = controls.Children.OfType<TextBlock>().Single();
-        bool frequenciesOnly = window.Title.StartsWith("ЧАСТОТЫ");
-        Assert(status.Text.Contains(frequenciesOnly ? "Запросов к XMLRiver: до 4. Стоимость: до 0,1 ₽" :
-            "Запросов к XMLRiver: до 1. Стоимость: до 0,025 ₽"), "estimate only for supported masks");
+        Assert(window.Title == "СБОР ЧАСТОТ XMLRIVER", "title of the unified frequency window");
+        Assert(status.Text.Contains("Запросов к XMLRiver: до 1. Стоимость: до 0,025 ₽"), "estimate only for supported masks");
         var options = ((StackPanel)controls.Children[0]).Children.OfType<WrapPanel>().ToArray();
+        var mode = options[0].Children.OfType<ComboBox>().Single(combo => combo.Items.Contains("Все фразы"));
+        Assert(Equals(mode.SelectedItem, "Только отмеченные фразы"), "default to marked phrases in seasonality");
+        mode.SelectedIndex = 1;
+        Assert(status.Text.Contains("Фраз к обработке: 2"), "collect all unlocked phrases of the active group when chosen");
+        mode.SelectedIndex = 0;
+        Assert(status.Text.Contains("Фраз к обработке: 1"), "restore marked-only scope");
         var updateTable = options.SelectMany(row => row.Children.OfType<CheckBox>())
-            .SingleOrDefault(box => Equals(box.Content, "Обновлять частоты в таблице фраз"));
-        Assert((updateTable == null) == frequenciesOnly, "combined collection offered only in seasonality");
-        if (updateTable != null)
-        {
-            Assert(updateTable.IsChecked == false, "updating phrase columns requires opting in");
-            string estimate = status.Text;
-            updateTable.IsChecked = true;
-            Assert(status.Text == estimate, "combined collection uses the same requests");
-        }
+            .Single(box => Equals(box.Content, "Обновлять частоты в таблице фраз"));
+        Assert(updateTable.IsChecked == false, "updating phrase columns requires opting in");
+        string estimate = status.Text;
+        updateTable.IsChecked = true;
+        Assert(status.Text == estimate, "combined collection uses the same requests");
         var preset = options.SelectMany(row => row.Children.OfType<ComboBox>())
             .Single(combo => combo.Items.Contains("Свой период"));
         var dates = options[1].Children.OfType<DatePicker>().ToArray();
         var lastMonth = dates[1].SelectedDate.Value;
-        Assert(preset.SelectedIndex == (frequenciesOnly ? 0 : 2), "default period for each window");
+        Assert(preset.SelectedIndex == 2, "default to a full year");
         preset.SelectedIndex = 2;
         Assert(dates[0].SelectedDate.Value == lastMonth.AddDays(1).AddMonths(-12), "year preset");
+        var exact = options.SelectMany(row => row.Children.OfType<CheckBox>())
+            .Where(item => new[] { "\"QUERY\"", "\"!QUERY\"", "Своя маска" }.Contains((string)item.Content)).ToArray();
+        Assert(exact.Length == 3 && exact.All(item => !item.IsEnabled && item.IsChecked == false),
+            "show unavailable masks as unchecked for the year");
         preset.SelectedIndex = 0;
         Assert(dates[0].SelectedDate.Value == lastMonth.AddDays(1).AddMonths(-1) && !dates[0].IsEnabled, "previous month preset");
+        Assert(exact.All(item => item.IsEnabled && item.IsChecked == true) &&
+            status.Text.Contains("Запросов к XMLRiver: до 4. Стоимость: до 0,1 ₽"), "previous month totals support all four masks");
         preset.SelectedIndex = 1;
         dates[0].SelectedDate = new DateTime(2025, 3, 15);
         Assert(dates[0].SelectedDate.Value == new DateTime(2025, 3, 1) &&
             dates[1].SelectedDate.Value == new DateTime(2025, 3, 31), "calendar month picker");
+        Assert(exact.All(item => !item.IsEnabled && item.IsChecked == false), "show unavailable masks as unchecked for the chosen month");
         var grouping = options[1].Children.OfType<ComboBox>().Single(combo => combo.Items.Contains("Дни"));
         preset.SelectedIndex = preset.Items.IndexOf("Последние 60 дней");
         var today = DateTime.UtcNow.AddHours(3).Date;
         Assert(grouping.SelectedItem.ToString() == "Дни" && dates[0].SelectedDate.Value == today.AddDays(-60) &&
             dates[1].SelectedDate.Value == today.AddDays(-1), "preset for the latest 60 complete days");
         Assert(status.Text.Contains("Запросов к XMLRiver: до 4. Стоимость: до 0,1 ₽"), "one history request per mask across 60 days");
+        exact[0].IsChecked = false;
+        preset.SelectedIndex = 2;
+        preset.SelectedIndex = preset.Items.IndexOf("Последние 60 дней");
+        Assert(exact[0].IsChecked == false && exact.Skip(1).All(item => item.IsChecked == true && item.IsEnabled),
+            "restore manual mask choices when the chosen detail supports them");
+        exact[0].IsChecked = true;
         preset.SelectedIndex = 3;
         Assert(dates.All(date => date.IsEnabled), "custom date range");
         grouping.SelectedIndex = 2;

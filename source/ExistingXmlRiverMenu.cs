@@ -12,8 +12,7 @@ using KeyCollector.Services;
 
 public sealed class ExistingXmlRiverMenu
 {
-	public const string Caption = "Собрать частоты имеющихся фраз";
-    private const string SeasonalityCaption = "Сезонность по маскам XMLRiver";
+	public const string Caption = "Сбор частот XMLRiver";
     private const string QuickSerpCaption = "Быстрый сбор выдачи и позиций";
 
 	private readonly IRibbonManager manager;
@@ -21,7 +20,6 @@ public sealed class ExistingXmlRiverMenu
 	private readonly ICommand phrases;
 
 	private readonly ICommand frequencies;
-    private readonly ICommand seasonality;
     private readonly ICommand quickSerp;
 
 	private readonly string iconSource;
@@ -33,7 +31,7 @@ public sealed class ExistingXmlRiverMenu
 	private int attempts;
 
 	public ExistingXmlRiverMenu(IRibbonManager manager, ICommand phrases, ICommand frequencies, string iconSource = null,
-        ICommand seasonality = null, ICommand quickSerp = null)
+        ICommand quickSerp = null)
 	{
 		if (manager == null)
 		{
@@ -50,7 +48,6 @@ public sealed class ExistingXmlRiverMenu
 		this.manager = manager;
 		this.phrases = phrases;
 		this.frequencies = frequencies;
-        this.seasonality = seasonality;
         this.quickSerp = quickSerp;
 		this.iconSource = iconSource;
 	}
@@ -124,12 +121,10 @@ public sealed class ExistingXmlRiverMenu
         string icon = iconSource ?? MenuIcon.GetUri(Path.Combine(KCEnvironment.KCAppDataFolder, "XMLRiverNew"));
 		if (!menuTool.Items.OfType<ButtonTool>().Any(button => object.Equals(button.Caption, Caption)))
 		{
-			ButtonTool newItem = manager.CreateButtonTool(Caption, "Parsing.PaidAPI.XMLRiver.ExistingFrequencies", icon, "Частоты за выбранный период", "Выбери период и маски для отмеченных строк или пустых частот.", frequencies, null);
+			ButtonTool newItem = manager.CreateButtonTool(Caption, "Parsing.PaidAPI.XMLRiver.Seasonality", icon,
+                Caption, "Частоты и динамика выбранных фраз по маскам за указанный период.", frequencies, null);
 			menuTool.Items.Add(newItem);
 		}
-        if (seasonality != null && !menuTool.Items.OfType<ButtonTool>().Any(button => object.Equals(button.Caption, SeasonalityCaption)))
-            menuTool.Items.Add(manager.CreateButtonTool(SeasonalityCaption, "Parsing.PaidAPI.XMLRiver.Seasonality", icon,
-                "Сезонность по маскам XMLRiver", "Динамика отмеченных фраз за выбранный период с разбивкой по месяцам, неделям или дням.", seasonality, null));
         if (quickSerp != null && !menuTool.Items.OfType<ButtonTool>().Any(button => object.Equals(button.Caption, QuickSerpCaption)))
             menuTool.Items.Add(manager.CreateButtonTool(QuickSerpCaption, "Parsing.PaidAPI.XMLRiver.QuickSerp", icon,
                 "Быстрый сбор выдачи и позиций", "Яндекс через Search API или живую выдачу XMLRiver.", quickSerp, null));

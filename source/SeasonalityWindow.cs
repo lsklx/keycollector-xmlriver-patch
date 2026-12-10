@@ -43,13 +43,13 @@ internal sealed class SeasonalityWindow : Window
 
     private readonly SimpleClientProvider provider;
     private readonly SeasonalityStore store;
-    private readonly bool frequenciesOnly;
+    private readonly XmlRiverFrequencyStore frequencyStore;
     private readonly Func<Task> refreshFrequencies;
     private readonly Action refreshSeasonality;
     private readonly ComboBox groups = new ComboBox { MinWidth = 220 };
     private readonly ComboBox rowsMode = new ComboBox
     {
-        ItemsSource = new[] { "Отмеченные строки", "Строки с неполученными данными" }, SelectedIndex = 0
+        ItemsSource = new[] { "Только отмеченные фразы", "Все фразы", "Фразы с пустыми частотами" }, SelectedIndex = 0
     };
     private readonly ComboBox grouping = new ComboBox { ItemsSource = new[] { "Месяцы", "Недели", "Дни" }, SelectedIndex = 0 };
     private readonly ComboBox periodPreset = new ComboBox
@@ -66,11 +66,12 @@ internal sealed class SeasonalityWindow : Window
         new CheckBox { Content = "Планшеты", IsChecked = true, Tag = "tablet" }
     };
     private readonly CheckBox[] masks = SeasonalityMasks.Defaults.Select(mask => new CheckBox { Content = mask, IsChecked = true }).ToArray();
+    private readonly bool?[] hiddenMaskChoices = new bool?[SeasonalityMasks.Defaults.Length];
     private readonly TextBox customMask = new TextBox { Text = SeasonalityMasks.Defaults[3], MinWidth = 124 };
     private readonly CheckBox updateFrequencyColumns = new CheckBox
     {
         Content = "Обновлять частоты в таблице фраз",
-        ToolTip = "Записать итог за период. По месяцам и неделям обновляется только базовая частота. При пропусках прежнее значение сохраняется."
+        ToolTip = "Обновить колонки XMLRiver за последний календарный месяц и за 12 полных месяцев."
     };
     private readonly Button run = new Button { Content = "Собрать", MinWidth = 100 };
     private readonly Button cancel = new Button { Content = "Остановить", MinWidth = 100, IsEnabled = false };
@@ -81,20 +82,21 @@ internal sealed class SeasonalityWindow : Window
     private readonly StackPanel options = new StackPanel();
     private CancellationTokenSource activeRun;
     private bool updatingPeriod;
+    private bool updatingMaskSupport;
     private SeasonalityKeyword[] keywords;
     private readonly GroupChoice activeGroup;
 
-    internal SeasonalityWindow(IProjectManager project, SimpleClientProvider provider, bool frequenciesOnly = false,
+    internal SeasonalityWindow(IProjectManager project, SimpleClientProvider provider,
         Func<Task> refreshFrequencies = null, int[] activeGroupIds = null, string activeGroupName = null,
         string regionPreferences = null, Action refreshSeasonality = null)
     {
         this.provider = provider;
-        this.frequenciesOnly = frequenciesOnly;
         this.refreshFrequencies = refreshFrequencies;
         this.refreshSeasonality = refreshSeasonality;
         if (regionPreferences != null)
             regions.Remember(this, regionPreferences);
         store = new SeasonalityStore(project);
+        frequencyStore = new XmlRiverFrequencyStore(project);
         var activeIds = (activeGroupIds ?? new int[0]).Distinct().Select(id => (long)id).ToArray();
         if (activeIds.Length == 0)
             activeGroup = new GroupChoice("Выбери группу", activeIds);
@@ -103,12 +105,11 @@ internal sealed class SeasonalityWindow : Window
         else
             activeGroup = new GroupChoice(string.IsNullOrWhiteSpace(activeGroupName) ? "Активная группа" :
                 "Активная: " + activeGroupName, activeIds);
-        Title = (frequenciesOnly ? "Частоты имеющихся фраз через XMLRiver" : "Сезонность Wordstat через XMLRiver")
-            .ToUpperInvariant();
-        Width = frequenciesOnly ? 840 : 1080;
-        Height = frequenciesOnly ? 360 : 670;
+        Title = ExistingXmlRiverMenu.Caption.ToUpperInvariant();
+        Width = 1080;
+        Height = 670;
         MinWidth = 720;
-        MinHeight = frequenciesOnly ? 320 : 490;
+        MinHeight = 490;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         if (!SystemParameters.HighContrast)
         {
@@ -127,29 +128,17 @@ internal sealed class SeasonalityWindow : Window
         DockPanel.SetDock(controls, Dock.Top);
         root.Children.Add(controls);
         controls.Children.Add(options);
-        if (frequenciesOnly)
-        {
-            periodPreset.SelectedIndex = 0;
-            periodPreset.ToolTip = "В выбранные колонки частот записывается итог за весь период.";
-            options.Children.Add(Row("Строки", rowsMode, "Группа", groups));
-            options.Children.Add(Row("Период", periodPreset, "Группировка", grouping, "С", start, "По", end));
-        }
-        else
-        {
-            options.Children.Add(Row("Группа", groups, "Период", periodPreset));
-            options.Children.Add(Row("Группировка", grouping, "С", start, "По", end));
-        }
+        options.Children.Add(Row("Фразы", rowsMode, "Группа", groups));
+        options.Children.Add(Row("Период", periodPreset, "Группировка", grouping, "С", start, "По", end));
         options.Children.Add(Row("Регион", regions, "Устройства", devices[0], devices[1], devices[2]));
         masks[3].Content = "Своя маска";
         options.Children.Add(Row("Маски", masks[0], masks[1], masks[2], masks[3], customMask));
         options.Children.Add(maskSupport);
-        if (!frequenciesOnly)
-            options.Children.Add(Row(updateFrequencyColumns));
+        options.Children.Add(Row(updateFrequencyColumns));
         controls.Children.Add(Row(run, cancel));
         controls.Children.Add(status);
 
-        if (!frequenciesOnly)
-            root.Children.Add(detail.WithResults(results));
+        root.Children.Add(detail.WithResults(results));
         var frame = new DockPanel();
         var title = new WordstatTitleBar(this);
         DockPanel.SetDock(title, Dock.Top);
@@ -181,8 +170,7 @@ internal sealed class SeasonalityWindow : Window
                 ApplyPeriodPreset();
         };
         LoadRows();
-        if (!frequenciesOnly)
-            results.ItemsSource = store.Read();
+        results.ItemsSource = store.Read();
         UpdateEstimate();
 
         results.SelectionChanged += (sender, args) => ShowDetails();
@@ -267,25 +255,33 @@ internal sealed class SeasonalityWindow : Window
 
     private bool MissingOnly
     {
-        get { return frequenciesOnly && rowsMode.SelectedIndex == 1; }
+        get { return rowsMode.SelectedIndex == 2; }
     }
 
     private void LoadRows()
     {
         var selectedGroup = groups.SelectedItem as GroupChoice;
-        keywords = (MissingOnly ? store.WithMissingFrequencies() : store.Marked()).ToArray();
-        var markedGroups = keywords.GroupBy(kw => kw.GroupId).Select(group => group.First()).ToArray();
+        bool allPhrases = rowsMode.SelectedIndex == 1;
+        keywords = (MissingOnly ? store.WithMissingFrequencies() : store.Keywords(!allPhrases)).ToArray();
+        var availableGroups = keywords.GroupBy(kw => kw.GroupId).Select(group => group.First()).ToArray();
         var choices = new[]
         {
             activeGroup,
-            new GroupChoice(MissingOnly ? "Все группы с пустыми частотами" : "Все группы с отмеченными строками", null)
-        }.Concat(markedGroups
+            new GroupChoice(allPhrases ? "Все группы" :
+                MissingOnly ? "Все группы с пустыми частотами" : "Все группы с отмеченными строками", null)
+        }.Concat(availableGroups
             .Where(group => activeGroup.Ids.Length != 1 || activeGroup.Ids[0] != group.GroupId)
-            .Select(group => new GroupChoice(group.Group + " (" + group.GroupId + ")", new[] { group.GroupId }))).ToArray();
-        groups.ItemsSource = choices;
-        groups.SelectedItem = selectedGroup == null ? activeGroup : choices.FirstOrDefault(choice =>
+            .Select(group => new GroupChoice(group.Group + " (" + group.GroupId + ")", new[] { group.GroupId }))).ToList();
+        var choiceToKeep = selectedGroup == null ? activeGroup : choices.FirstOrDefault(choice =>
             selectedGroup.Ids == null ? choice.Ids == null :
-            choice.Ids != null && choice.Ids.SequenceEqual(selectedGroup.Ids)) ?? activeGroup;
+            choice.Ids != null && choice.Ids.SequenceEqual(selectedGroup.Ids));
+        if (choiceToKeep == null)
+        {
+            choiceToKeep = selectedGroup;
+            choices.Add(choiceToKeep);
+        }
+        groups.ItemsSource = choices;
+        groups.SelectedItem = choiceToKeep;
     }
 
     private SeasonalityKeyword[] SelectedKeywords()
@@ -317,11 +313,21 @@ internal sealed class SeasonalityWindow : Window
 
     private void UpdateMaskSupport()
     {
-        bool monthlyOrWeekly = !(frequenciesOnly && periodPreset.SelectedIndex == 0) && SelectedGrouping() != "day";
+        bool monthlyOrWeekly = periodPreset.SelectedIndex != 0 && SelectedGrouping() != "day";
         const string hint = "В динамике за месяцы и недели Вордстат учитывает только оператор +. Для остальных операторов выбери «Свой период» и «Дни».";
         for (int i = 0; i < masks.Length; i++)
         {
             bool supported = !monthlyOrWeekly || SeasonalityMasks.SupportsDynamics(MaskAt(i), SelectedGrouping());
+            if (!supported && !hiddenMaskChoices[i].HasValue)
+            {
+                hiddenMaskChoices[i] = masks[i].IsChecked == true;
+                masks[i].IsChecked = false;
+            }
+            else if (supported && hiddenMaskChoices[i].HasValue)
+            {
+                masks[i].IsChecked = hiddenMaskChoices[i].Value;
+                hiddenMaskChoices[i] = null;
+            }
             masks[i].IsEnabled = supported;
             masks[i].ToolTip = supported ? null : hint;
         }
@@ -331,7 +337,11 @@ internal sealed class SeasonalityWindow : Window
 
     private void UpdateEstimate()
     {
-        UpdateMaskSupport();
+        if (updatingMaskSupport)
+            return;
+        updatingMaskSupport = true;
+        try { UpdateMaskSupport(); }
+        finally { updatingMaskSupport = false; }
         var rows = SelectedKeywords();
         var selectedMasks = SelectedMasks();
         int selectedFields = selectedMasks.Aggregate(0, (bits, mask) => bits | (1 << mask.Key));
@@ -343,8 +353,7 @@ internal sealed class SeasonalityWindow : Window
             : (long)rows.Length * selectedMasks.Select(mask => mask.Value).Distinct(StringComparer.Ordinal).Count();
         run.IsEnabled = eligibleRows > 0 && selectedMasks.Length > 0;
         decimal estimatedCost = count * 25m / 1000m;
-        status.Text = (frequenciesOnly ? "В колонки частот записывается итог за выбранный период. " : "") +
-            "Фраз к обработке: " + eligibleRows + ". Масок: " + selectedMasks.Length +
+        status.Text = "Фраз к обработке: " + eligibleRows + ". Масок: " + selectedMasks.Length +
             ". Запросов к XMLRiver: до " + count +
             ". Стоимость: до " + estimatedCost.ToString("0.###", CultureInfo.GetCultureInfo("ru-RU")) +
             " ₽ по ставке 25 ₽ за 1000 запросов, без учёта повторов при ошибках.";
@@ -352,21 +361,19 @@ internal sealed class SeasonalityWindow : Window
 
     private async void RunClicked(object sender, RoutedEventArgs args)
     {
-        SeasonalityPeriod period = null;
+        SeasonalityPeriod period;
         string regionList;
         string deviceList;
         var selectedMasks = SelectedMasks();
         bool missing = MissingOnly;
-        bool updateTable = !frequenciesOnly && updateFrequencyColumns.IsChecked == true;
+        bool previousMonth = periodPreset.SelectedIndex == 0;
+        bool updateTable = updateFrequencyColumns.IsChecked == true;
         SeasonalityKeyword[] rows = SelectedKeywords();
         try
         {
-            if (!frequenciesOnly || periodPreset.SelectedIndex != 0)
-            {
-                if (!start.SelectedDate.HasValue || !end.SelectedDate.HasValue)
-                    throw new ArgumentException("Укажи обе даты.");
-                period = new SeasonalityPeriod(SelectedGrouping(), start.SelectedDate.Value, end.SelectedDate.Value);
-            }
+            if (!start.SelectedDate.HasValue || !end.SelectedDate.HasValue)
+                throw new ArgumentException("Укажи обе даты.");
+            period = new SeasonalityPeriod(SelectedGrouping(), start.SelectedDate.Value, end.SelectedDate.Value);
             regionList = regions.GetRegionList();
             var selectedDevices = devices.Where(device => device.IsChecked == true).Select(device => (string)device.Tag).ToArray();
             if (selectedDevices.Length == 0)
@@ -385,7 +392,7 @@ internal sealed class SeasonalityWindow : Window
         options.IsEnabled = false;
         run.IsEnabled = false;
         cancel.IsEnabled = true;
-        status.Text = frequenciesOnly ? "Запрашиваю частоты Wordstat…" : "Запрашиваю историю Wordstat…";
+        status.Text = "Запрашиваю данные Wordstat…";
         var progress = new Progress<string>(message => { if (activeRun != null) status.Text = message; });
         var sinceRefresh = new Stopwatch();
         bool pendingRefresh = false;
@@ -401,10 +408,8 @@ internal sealed class SeasonalityWindow : Window
         string outcome;
         try
         {
-            outcome = await Task.Run(() => frequenciesOnly
-                ? CollectFrequencies(rows, selectedMasks, missing, period, regionList, deviceList, progress, rowSaved, activeRun.Token)
-                : Collect(rows, selectedMasks, period, regionList, deviceList, progress,
-                    updateTable ? rowSaved : null, activeRun.Token));
+            outcome = await Task.Run(() => Collect(rows, selectedMasks, missing, previousMonth, period,
+                regionList, deviceList, progress, updateTable ? rowSaved : null, activeRun.Token));
         }
         catch (OperationCanceledException)
         {
@@ -424,14 +429,11 @@ internal sealed class SeasonalityWindow : Window
         {
             if (pendingRefresh && refreshFrequencies != null && !await RefreshFrequencyTable())
                 outcome += " Не удалось обновить таблицу Key Collector.";
-            if (frequenciesOnly)
+            if (MissingOnly)
                 LoadRows();
-            else
-            {
-                results.ItemsSource = store.Read();
-                if (refreshSeasonality != null)
-                    refreshSeasonality();
-            }
+            results.ItemsSource = store.Read();
+            if (refreshSeasonality != null)
+                refreshSeasonality();
         }
         catch (Exception error)
         {
@@ -461,63 +463,11 @@ internal sealed class SeasonalityWindow : Window
         }
     }
 
-    private string CollectFrequencies(SeasonalityKeyword[] rows, KeyValuePair<int, string>[] masks, bool missing,
-        SeasonalityPeriod period, string regionList, string deviceList, IProgress<string> progress, Action rowSaved, CancellationToken token)
-    {
-        int saved = 0, failed = 0;
-        var client = provider.Client;
-        foreach (var row in rows)
-        {
-            token.ThrowIfCancellationRequested();
-            var needed = missing ? masks.Where(mask => (row.MissingFrequencyFields & (1 << mask.Key)) != 0).ToArray() : masks;
-            if (needed.Length == 0)
-                continue;
-            try
-            {
-                var fields = new IExternalFieldData[needed.Length];
-                var totals = new Dictionary<string, int>(StringComparer.Ordinal);
-                for (int i = 0; i < needed.Length; i++)
-                {
-                    var mask = needed[i];
-                    string query = SeasonalityMasks.Build(row.Phrase, mask.Value);
-                    ValidateDynamicsQuery(query, period);
-                    int count;
-                    if (!totals.TryGetValue(query, out count))
-                    {
-                        count = period == null
-                            ? client.FetchFrequency(query, regionList, deviceList, token).Value
-                            : client.FetchSeasonality(query, regionList, deviceList, period, token).FrequencyFor(period);
-                        totals.Add(query, count);
-                    }
-                    fields[i] = FrequencyField(mask.Key, count);
-                }
-                token.ThrowIfCancellationRequested();
-                store.WriteFrequencies(row, fields);
-                saved++;
-                rowSaved();
-            }
-            catch (ProviderException error)
-            {
-                if (IsGlobalProviderFailure(error.Code))
-                    throw;
-                failed++;
-                Program.Log("frequency request failed keywordId=" + row.Id + " providerCode=" + error.Code);
-            }
-            catch (System.IO.InvalidDataException)
-            {
-                failed++;
-                Program.Log("frequency response or phrase invalid keywordId=" + row.Id);
-            }
-            if ((saved + failed) % 12 == 0)
-                progress.Report("Обновлено строк: " + saved + ". Ошибок: " + failed + ".");
-        }
-        return "Обновлено строк: " + saved + ". Ошибок: " + failed + ".";
-    }
-
-    private string Collect(SeasonalityKeyword[] rows, KeyValuePair<int, string>[] selectedMasks, SeasonalityPeriod period,
+    private string Collect(SeasonalityKeyword[] rows, KeyValuePair<int, string>[] selectedMasks, bool missing,
+        bool previousMonth, SeasonalityPeriod period,
         string regionList, string deviceList, IProgress<string> progress, Action frequencySaved, CancellationToken token)
     {
-        int saved = 0, failed = 0, incomplete = 0, updatedFields = 0, skippedFields = 0;
+        int saved = 0, failed = 0, incomplete = 0, updatedFields = 0, partialFields = 0, skippedFields = 0;
         int expectedPeriods = period.Dates().Count();
         var masks = selectedMasks.GroupBy(mask => mask.Value, StringComparer.Ordinal).ToArray();
         var client = provider.Client;
@@ -527,11 +477,26 @@ internal sealed class SeasonalityWindow : Window
             foreach (var mask in masks)
             {
                 token.ThrowIfCancellationRequested();
+                var slots = mask.Where(item => !missing || (row.MissingFrequencyFields & (1 << item.Key)) != 0)
+                    .Select(item => item.Key).ToArray();
+                if (slots.Length == 0)
+                    continue;
                 try
                 {
                     string query = SeasonalityMasks.Build(row.Phrase, mask.Key);
-                    ValidateDynamicsQuery(query, period);
-                    var series = client.FetchSeasonality(query, regionList, deviceList, period, token);
+                    SeasonalitySeries series;
+                    if (previousMonth)
+                    {
+                        int frequency = client.FetchFrequency(query, regionList, deviceList, token).Value;
+                        series = SeasonalitySeries.FromMonth(period.Start, frequency);
+                    }
+                    else
+                    {
+                        ValidateDynamicsQuery(query, period);
+                        series = client.FetchSeasonality(query, regionList, deviceList, period, token);
+                    }
+                    token.ThrowIfCancellationRequested();
+                    series = store.CompleteFromHistory(row, mask.Key, query, period, regionList, deviceList, series);
                     token.ThrowIfCancellationRequested();
                     if (store.Save(collectionRun, row, mask.Key, query, period, regionList, deviceList, series))
                     {
@@ -540,21 +505,16 @@ internal sealed class SeasonalityWindow : Window
                             incomplete++;
                         if (frequencySaved != null)
                         {
-                            int total;
-                            if (series.TryFrequencyFor(period, out total))
+                            if (series.Values.Count != 0 && period.Grouping != "week")
                             {
-                                var fields = mask.Where(item => SeasonalityMasks.CanUpdateFrequencyFromDynamics(item.Key, period))
-                                    .Select(item => FrequencyField(item.Key, total)).ToArray();
-                                skippedFields += mask.Count() - fields.Length;
-                                if (fields.Length != 0)
-                                {
-                                    store.WriteFrequencies(row, fields);
-                                    updatedFields += fields.Length;
-                                    frequencySaved();
-                                }
+                                UpdateFrequencyArchive(row.Id, mask.Key, slots, query, regionList, deviceList, period, series);
+                                updatedFields += slots.Length;
+                                if (series.Values.Count != expectedPeriods)
+                                    partialFields += slots.Length;
+                                frequencySaved();
                             }
                             else
-                                skippedFields += mask.Count();
+                                skippedFields += slots.Length;
                         }
                     }
                     else
@@ -578,13 +538,24 @@ internal sealed class SeasonalityWindow : Window
         }
         string summary = "Сохранено рядов: " + saved + ". С пропусками: " + incomplete + ". Ошибок: " + failed + ".";
         return frequencySaved == null ? summary :
-            summary + " Обновлено ячеек частот: " + updatedFields + ". Пропущено ячеек частот: " + skippedFields + ".";
+            summary + " Обновлено ячеек частот: " + updatedFields + " (по неполным дневным рядам: " + partialFields +
+            "). Пропущено ячеек частот: " + skippedFields + ".";
     }
 
-    private static IExternalFieldData FrequencyField(int index, int count)
+    private void UpdateFrequencyArchive(long keywordId, string mask, IEnumerable<int> slots, string query, string regions,
+        string devices, SeasonalityPeriod period, SeasonalitySeries series)
     {
-        return new ExternalFieldData("Module_YandexWordstat", ExistingKeywordRowCollector.Fields[index]) { Value = count };
+        if (period.Grouping == "day")
+        {
+            var oldest = XmlRiverFrequencyStore.CurrentMonth().AddMonths(-12);
+            var latest = DateTime.UtcNow.AddHours(3).Date.AddDays(-1);
+            frequencyStore.SaveDays(keywordId, slots, query, regions, devices,
+                store.ArchivedDays(keywordId, mask, query, regions, devices, oldest, latest));
+        }
+        else
+            frequencyStore.SaveSeries(keywordId, slots, query, regions, devices, period, series);
     }
+
 
     private static void ValidateDynamicsQuery(string query, SeasonalityPeriod period)
     {

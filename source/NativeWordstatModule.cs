@@ -79,7 +79,7 @@ public sealed class NativeWordstatModule : AModule
 		{
 			get
 			{
-				return "1.3-beta";
+				return "1.3-alpha";
 			}
 		}
 	}
@@ -95,6 +95,8 @@ public sealed class NativeWordstatModule : AModule
     private IProjectManager activeProject;
     private SimpleClientProvider clientProvider;
     private SeasonalityPanel seasonalityPanel;
+    private bool seasonalityPanelRestored;
+    private XmlRiverFrequencyColumns frequencyColumns;
 
 	public override string Name
 	{
@@ -135,6 +137,30 @@ public sealed class NativeWordstatModule : AModule
 		ScheduleMenuAttachment();
 	}
 
+    public override void InitializeProjectStructure(IProjectManager projectManager)
+    {
+        base.InitializeProjectStructure(projectManager);
+        new XmlRiverFrequencyStore(projectManager).Initialize();
+    }
+
+    protected override void ConfigureUIComponents(IUIComponentService uiComponentService)
+    {
+        base.ConfigureUIComponents(uiComponentService);
+        if (frequencyColumns != null)
+            return;
+        try
+        {
+            var columns = new XmlRiverFrequencyColumns(Name, ModuleLoadingIndex);
+            columns.Register(uiComponentService, XmlRiverIcon());
+            frequencyColumns = columns;
+            Program.Log("XMLRiver monthly and rolling frequency columns registered");
+        }
+        catch (Exception error)
+        {
+            Program.Log("XMLRiver frequency column registration failed type=" + error.GetType().Name);
+        }
+    }
+
 	private void ScheduleMenuAttachment()
 	{
 		Application current = Application.Current;
@@ -146,8 +172,10 @@ public sealed class NativeWordstatModule : AModule
 		{
 			try
 			{
-				IRibbonManager manager = Kernel.Get<IUIComponentService>(new IParameter[0]).RibbonManager;
+				var components = Kernel.Get<IUIComponentService>(new IParameter[0]);
+				IRibbonManager manager = components.RibbonManager;
                 AttachSeasonalityPanelEntry(manager);
+                RestoreSeasonalityPanel();
 				if (menuActivation == null)
 				{
 					menuActivation = new ExistingMenuActivation(manager.Ribbon, () =>
@@ -156,6 +184,8 @@ public sealed class NativeWordstatModule : AModule
 					});
 				}
 				menuActivation.Start();
+                if (frequencyColumns != null)
+                    frequencyColumns.UpdateGrid(components.DataGridManager, activeProject);
 			}
 			catch (Exception ex)
 			{
@@ -176,8 +206,7 @@ public sealed class NativeWordstatModule : AModule
 					return;
 				}
 				ICommand phrases = (ICommand)aModule.GetType().GetProperty("OpenKeywordsParsingDialogCommand").GetValue(aModule, null);
-				menuExtension = new ExistingXmlRiverMenu(manager, phrases, new DelegateCommand(() => ShowWordstatWindow(true)),
-                    seasonality: new DelegateCommand(() => ShowWordstatWindow(false)),
+				menuExtension = new ExistingXmlRiverMenu(manager, phrases, new DelegateCommand(ShowWordstatWindow),
                     quickSerp: new DelegateCommand(ShowQuickSerpWindow));
 			}
 			menuExtension.Start();
@@ -206,20 +235,20 @@ public sealed class NativeWordstatModule : AModule
         }
     }
 
-    private void ShowWordstatWindow(bool previousMonth)
+    private void ShowWordstatWindow()
     {
         if (activeProject == null || clientProvider == null)
         {
-            MessageBox.Show("Открой проект Key Collector.", "Сезонность XMLRiver");
+            MessageBox.Show("Открой проект Key Collector.", ExistingXmlRiverMenu.Caption);
             return;
         }
         try
         {
             var groupManager = activeProject.KeywordGroupManager;
             var group = groupManager.ActiveKeywordGroup as KeywordGroup;
-            var window = new SeasonalityWindow(activeProject, clientProvider, previousMonth,
-                RefreshFrequencies, groupManager.GetActiveKeywordGroupIds(),
-                group == null ? null : group.Header, RegionPreferences(previousMonth ? "frequencies" : "seasonality"),
+            var window = new SeasonalityWindow(activeProject, clientProvider,
+                frequencyColumns == null ? (Func<Task>)null : RefreshFrequencies, groupManager.GetActiveKeywordGroupIds(),
+                group == null ? null : group.Header, RegionPreferences("seasonality"),
                 () => { if (seasonalityPanel != null) seasonalityPanel.Refresh(); });
             if (Application.Current.MainWindow != null)
                 window.Owner = Application.Current.MainWindow;
@@ -233,6 +262,49 @@ public sealed class NativeWordstatModule : AModule
     }
 
     private void ShowSeasonalityPanel()
+    {
+        OpenSeasonalityPanel(true);
+    }
+
+    private void RestoreSeasonalityPanel()
+    {
+        if (seasonalityPanelRestored)
+            return;
+
+        if (File.Exists(SeasonalityPanelHiddenPreference()))
+        {
+            seasonalityPanelRestored = true;
+            return;
+        }
+
+        OpenSeasonalityPanel(false);
+    }
+
+    private static string SeasonalityPanelHiddenPreference()
+    {
+        return Path.Combine(KCEnvironment.KCAppDataFolder, "XMLRiverNew", "preferences", "seasonality-panel-hidden");
+    }
+
+    private static void RememberSeasonalityPanelHidden(bool hidden)
+    {
+        try
+        {
+            string path = SeasonalityPanelHiddenPreference();
+            if (hidden)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(path, string.Empty);
+            }
+            else
+                File.Delete(path);
+        }
+        catch (Exception error)
+        {
+            Program.Log("seasonality panel preference failed type=" + error.GetType().Name);
+        }
+    }
+
+    private void OpenSeasonalityPanel(bool activate)
     {
         try
         {
@@ -249,17 +321,30 @@ public sealed class NativeWordstatModule : AModule
                     IconPath = XmlRiverIcon(),
                     Content = seasonalityPanel,
                     AutoRemoveWhenClosed = true,
-                    BeforeCloseAction = closed => seasonalityPanel = null
+                    BeforeCloseAction = closed =>
+                    {
+                        seasonalityPanel = null;
+                        if (!Application.Current.Dispatcher.HasShutdownStarted)
+                            RememberSeasonalityPanelHidden(true);
+                    }
                 });
             }
             pane.Visibility = Visibility.Visible;
-            pane.Activate();
+            seasonalityPanelRestored = true;
+            if (activate)
+            {
+                pane.Activate();
+                RememberSeasonalityPanelHidden(false);
+            }
+            if (seasonalityPanel != null)
+                seasonalityPanel.Refresh();
             Program.Log("seasonality panel opened");
         }
         catch (Exception error)
         {
             Program.Log("seasonality panel opening failed type=" + error.GetType().Name);
-            MessageBox.Show("Не удалось открыть панель сезонности XMLRiver.", "XMLRiver");
+            if (activate)
+                MessageBox.Show("Не удалось открыть панель сезонности XMLRiver.", "XMLRiver");
         }
     }
 

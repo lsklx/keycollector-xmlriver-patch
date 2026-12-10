@@ -69,11 +69,6 @@ internal static class SeasonalityMasks
         return grouping == "day" || !Regex.IsMatch(query ?? "", @"[""!\[\](){|}]|(?:^|\s)-");
     }
 
-    internal static bool CanUpdateFrequencyFromDynamics(int fieldIndex, SeasonalityPeriod period)
-    {
-        return fieldIndex == 0 || period.Grouping == "day";
-    }
-
     public static string Build(string phrase, string mask)
     {
         if (mask == "QUERY")
@@ -98,6 +93,11 @@ internal sealed class SeasonalitySeries
     {
         Values = values;
         PreviousMonth = previousMonth;
+    }
+
+    internal static SeasonalitySeries FromMonth(DateTime month, int value)
+    {
+        return new SeasonalitySeries(new Dictionary<string, long> { { DateKey(month), value } }, value);
     }
 
     public static SeasonalitySeries Parse(string json, SeasonalityPeriod period)
@@ -151,17 +151,30 @@ internal sealed class SeasonalitySeries
         return total;
     }
 
-    internal bool TryFrequencyFor(SeasonalityPeriod period, out int total)
+    internal bool TryFrequencyFor(SeasonalityPeriod period, out int total, bool allowIncomplete = false)
     {
         total = 0;
+        bool hasData = false;
         foreach (var date in period.Dates())
         {
             long value;
-            if (!Values.TryGetValue(DateKey(date), out value) || value > int.MaxValue - total)
+            if (!Values.TryGetValue(DateKey(date), out value))
+            {
+                if (!allowIncomplete)
+                    return false;
+                continue;
+            }
+            if (value > int.MaxValue - total)
                 return false;
+            hasData = true;
             total += (int)value;
         }
-        return true;
+        return hasData;
+    }
+
+    internal SeasonalitySeries WithPreviousDays(Dictionary<string, long> values)
+    {
+        return new SeasonalitySeries(values, PreviousMonth);
     }
 }
 
@@ -247,6 +260,7 @@ internal sealed class SavedSeasonality
             return new SeasonalityPoint { Date = key, Count = Values.TryGetValue(key, out value) ? (long?)value : null };
         }).ToArray();
     }
+
 }
 
 internal sealed class SeasonalityPoint
@@ -270,14 +284,15 @@ internal sealed class SeasonalityStore
         this.project = project;
     }
 
-    public List<SeasonalityKeyword> Marked()
+    public List<SeasonalityKeyword> Keywords(bool markedOnly = true)
     {
         var keywords = new List<SeasonalityKeyword>();
         using (var connection = project.SQLProjectHelper.GetSyncConnection())
         using (var command = connection.CreateCommand())
         {
             command.CommandText = @"SELECT k.Id,k.KeyText,g.Header,g.Id FROM Keywords k JOIN KeywordGroups g ON g.Id=k.GroupId
-WHERE k.IsChecked=1 AND k.IsLocked=0 AND g.IsRemoved=0 AND g.IsTrashBin=0 ORDER BY g.Header,k.Id";
+WHERE k.IsLocked=0 AND g.IsRemoved=0 AND g.IsTrashBin=0" +
+                (markedOnly ? " AND k.IsChecked=1" : "") + " ORDER BY g.Header,k.Id";
             using (var reader = command.ExecuteReader())
                 while (reader.Read())
                     keywords.Add(new SeasonalityKeyword
@@ -296,17 +311,17 @@ WHERE k.IsChecked=1 AND k.IsLocked=0 AND g.IsRemoved=0 AND g.IsTrashBin=0 ORDER 
         using (var command = connection.CreateCommand())
         {
             command.CommandText = @"SELECT k.Id,k.KeyText,g.Header,g.Id,
-f.BaseFrequency IS NULL,f.QuoteFrequency IS NULL,f.QuotePointFrequency IS NULL,f.CustomMaskFrequency IS NULL
+f.XRMonthBase IS NULL,f.XRMonthQuote IS NULL,f.XRMonthExact IS NULL,f.XRMonthMask IS NULL
 FROM Keywords k JOIN KeywordGroups g ON g.Id=k.GroupId
-LEFT JOIN Module_YandexWordstat f ON f.KeywordId=k.Id
+LEFT JOIN " + XmlRiverFrequencyStore.Table + @" f ON f.KeywordId=k.Id
 WHERE k.IsLocked=0 AND g.IsRemoved=0 AND g.IsTrashBin=0
-AND (f.BaseFrequency IS NULL OR f.QuoteFrequency IS NULL OR f.QuotePointFrequency IS NULL OR f.CustomMaskFrequency IS NULL)
+AND (f.XRMonthBase IS NULL OR f.XRMonthQuote IS NULL OR f.XRMonthExact IS NULL OR f.XRMonthMask IS NULL)
 ORDER BY g.Header,k.Id";
             using (var reader = command.ExecuteReader())
                 while (reader.Read())
                 {
                     int missing = 0;
-                    for (int i = 0; i < ExistingKeywordRowCollector.Fields.Length; i++)
+                    for (int i = 0; i < XmlRiverFrequencyStore.MonthFields.Length; i++)
                         if (reader.GetInt64(4 + i) != 0)
                             missing |= 1 << i;
                     keywords.Add(new SeasonalityKeyword
@@ -317,11 +332,6 @@ ORDER BY g.Header,k.Id";
                 }
         }
         return keywords;
-    }
-
-    public void WriteFrequencies(SeasonalityKeyword keyword, IExternalFieldData[] values)
-    {
-        new ExternalDataProjectWriter(project).Write(new[] { new KeywordData { KeywordId = keyword.Id, Data = values } }, values);
     }
 
     public SeasonalityRun BeginRun()
@@ -367,6 +377,56 @@ FROM Keywords WHERE Id=@id AND KeyText=@phrase AND IsLocked=0";
             Parameter(save, "@expected", expected);
             return save.ExecuteNonQuery() == 1;
         }
+    }
+
+    internal SeasonalitySeries CompleteFromHistory(SeasonalityKeyword keyword, string mask, string query,
+        SeasonalityPeriod period, string regions, string devices, SeasonalitySeries series)
+    {
+        if (period.Grouping != "day" || series.Values.Count == 0)
+            return series;
+        var dates = new HashSet<string>(period.Dates().Select(SeasonalitySeries.DateKey));
+        if (series.Values.Count == dates.Count)
+            return series;
+        var merged = new Dictionary<string, long>(series.Values, StringComparer.Ordinal);
+        foreach (var point in ArchivedDays(keyword.Id, mask, query, regions, devices, period.Start, period.End))
+            if (!merged.ContainsKey(point.Key))
+                merged.Add(point.Key, point.Value);
+        return series.WithPreviousDays(merged);
+    }
+
+    internal Dictionary<string, long> ArchivedDays(long keywordId, string mask, string query, string regions, string devices,
+        DateTime start, DateTime end)
+    {
+        var merged = new Dictionary<string, long>(StringComparer.Ordinal);
+        string first = SeasonalitySeries.DateKey(start);
+        string last = SeasonalitySeries.DateKey(end);
+        using (var connection = project.SQLProjectHelper.GetSyncConnection())
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = @"SELECT Series FROM Module_XMLRiverNew_SeasonalityHistory
+WHERE KeywordId=@id AND Grouping='day' AND Mask=@mask AND Query=@query AND Regions=@regions AND Devices=@devices
+AND StartDate<=@end AND EndDate>=@start ORDER BY CollectedAt DESC, rowid DESC";
+            Parameter(command, "@id", keywordId);
+            Parameter(command, "@mask", mask);
+            Parameter(command, "@query", query);
+            Parameter(command, "@regions", regions);
+            Parameter(command, "@devices", devices);
+            Parameter(command, "@start", first);
+            Parameter(command, "@end", last);
+            var json = WordstatData.Json();
+            using (var reader = command.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    var previous = json.Deserialize<Dictionary<string, long>>(reader.GetString(0));
+                    foreach (var point in previous)
+                        if (string.CompareOrdinal(point.Key, first) >= 0 && string.CompareOrdinal(point.Key, last) <= 0 &&
+                            !merged.ContainsKey(point.Key))
+                            merged.Add(point.Key, point.Value);
+                }
+            }
+        }
+        return merged;
     }
 
     public List<SavedSeasonality> Read(int[] keywordIds = null)
