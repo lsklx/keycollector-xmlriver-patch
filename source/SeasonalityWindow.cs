@@ -147,7 +147,7 @@ internal sealed class SeasonalityWindow : Window
         DockPanel.SetDock(title, Dock.Top);
         frame.Children.Add(title);
         frame.Children.Add(root);
-        Content = frame;
+        Content = WordstatTitleBar.Frame(frame);
 
         Column(results, "Запуск", "CollectedAt");
         Column(results, "Фраза", "Phrase");
@@ -368,8 +368,8 @@ internal sealed class SeasonalityWindow : Window
         if (pending != null)
         {
             int total = pending.Job.Work().Count();
-            status.Text = "Есть прерванный сбор. Проверено масок: " + pending.Progress.Next +
-                " из " + total + ". До завершения примерно " + CollectionTime.Estimate(total - pending.Progress.Next) +
+            status.Text = "Есть прерванный сбор. " + MaskProgress(pending.Progress.Next, total) +
+                " До завершения примерно " + CollectionTime.Estimate(total - pending.Progress.Next) +
                 ". Новый сбор. " + status.Text;
         }
     }
@@ -536,8 +536,10 @@ internal sealed class SeasonalityWindow : Window
 
         var run = store.BeginRun(job.RunId, job.StartedAt);
         int expectedPeriods = period.Dates().Count();
+        var workItems = job.Work();
+        int total = workItems.Count();
         bool recoverFirst = continuing;
-        foreach (var work in job.Work().Skip(checkpoint.Next))
+        foreach (var work in workItems.Skip(checkpoint.Next))
         {
             token.ThrowIfCancellationRequested();
             var row = work.Row;
@@ -597,16 +599,21 @@ internal sealed class SeasonalityWindow : Window
             if (tableUpdated && frequencySaved != null)
                 frequencySaved();
             if (checkpoint.Next % 12 == 0)
-                progress.Report("Проверено масок: " + checkpoint.Next + ". Ошибок: " + checkpoint.Failed + ".");
+                progress.Report(MaskProgress(checkpoint.Next, total) + " Ошибок: " + checkpoint.Failed + ".");
         }
         store.FinishJob(job.RunId);
-        string summary = "Проверено масок: " + checkpoint.Next + ". С пропусками: " + checkpoint.Incomplete +
+        string summary = MaskProgress(checkpoint.Next, total) + " С пропусками: " + checkpoint.Incomplete +
             ". Ошибок: " + checkpoint.Failed + ".";
         if (!ReferenceEquals(period, requestPeriod))
             summary += " Для оставшихся масок запрошены только ещё доступные даты.";
         return !job.UpdateTable ? summary :
             summary + " Обновлено ячеек частот: " + checkpoint.UpdatedFields + " (по неполным дневным рядам: " +
             checkpoint.PartialFields + "). Пропущено ячеек частот: " + checkpoint.SkippedFields + ".";
+    }
+
+    private static string MaskProgress(int processed, int total)
+    {
+        return "Проверено масок " + processed + " из " + total + ".";
     }
 
     private SeasonalitySeries FetchJobSeries(SeasonalityJob job, string query, SeasonalityPeriod period, CancellationToken token)

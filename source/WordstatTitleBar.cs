@@ -11,6 +11,18 @@ internal sealed class WordstatTitleBar : DockPanel
     private const double BarHeight = 32;
     private const double ResizeBorder = 5;
 
+    internal static Border Frame(DockPanel content)
+    {
+        return new Border
+        {
+            BorderThickness = new Thickness(1),
+            BorderBrush = SystemParameters.HighContrast ? SystemColors.WindowTextBrush :
+                new SolidColorBrush(Color.FromRgb(221, 221, 221)),
+            SnapsToDevicePixels = true,
+            Child = content
+        };
+    }
+
     internal WordstatTitleBar(Window window)
     {
         Height = BarHeight;

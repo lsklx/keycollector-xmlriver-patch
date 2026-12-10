@@ -102,7 +102,7 @@ internal sealed class QuickSerpWindow : Window
             Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
             Children = { stop, resume, run }
         });
-        Content = root;
+        Content = WordstatTitleBar.Frame(root);
         depth.SelectedIndex = 2;
         source.SelectionChanged += (sender, args) => UpdateSource();
         operation.SelectionChanged += (sender, args) => UpdateEstimate();

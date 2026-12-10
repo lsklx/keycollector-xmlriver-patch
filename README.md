@@ -11,7 +11,7 @@
 
 ## Установка
 
-Скачай ZIP из [релиза 1.3](https://github.com/lsklx/keycollector-xmlriver-patch/releases/tag/v1.3) и следуй инструкции из архива.
+Скачай [обновлённый ZIP версии 1.3](https://github.com/lsklx/keycollector-xmlriver-patch/releases/download/v1.3/KeyCollector-XMLRiver-patch-1.3-build.2.zip) и следуй инструкции из архива.
 
 Key Collector 4 обычно находится в одной из двух папок.
 

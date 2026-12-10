@@ -311,7 +311,7 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
             "track actual XML and live search speeds separately");
         var window = new QuickSerpWindow(keywords, reopened, null, null, new[] { 1 }, "QA", null,
             Path.Combine(work, "test-quick-serp-region.txt"));
-        var body = (StackPanel)((DockPanel)window.Content).Children[1];
+        var body = (StackPanel)DialogFrame(window).Children[1];
         Assert(body.Children.OfType<TextBlock>().First().Text.Contains("До 2 запросов. Примерно 8 сек") &&
             body.Children.OfType<StackPanel>().Last().Children.OfType<Button>()
                 .Single(button => Equals(button.Content, "Продолжить")).Visibility == Visibility.Visible,
@@ -371,8 +371,9 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
         var resume = DialogControls(secondWindow).Children.OfType<WrapPanel>().SelectMany(row => row.Children.OfType<Button>())
             .Single(button => Equals(button.Content, "Продолжить"));
         Assert(resume.IsEnabled && resume.Visibility == Visibility.Visible, "offer to resume when the window opens again");
-        Assert(DialogControls(secondWindow).Children.OfType<TextBlock>().Single().Text.Contains("До завершения примерно 4 сек"),
-            "estimate remaining time from the three pending masks");
+        string resumeStatus = DialogControls(secondWindow).Children.OfType<TextBlock>().Single().Text;
+        Assert(resumeStatus.Contains("Проверено масок 1 из 4.") && resumeStatus.Contains("До завершения примерно 4 сек"),
+            "show cumulative progress and estimate remaining time from the three pending masks");
         string summary = secondWindow.Collect(reopened, true, new Progress<string>(), null, CancellationToken.None,
             (query, requestPeriod, token) =>
             {
@@ -382,7 +383,7 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
         secondWindow.Close();
         Assert(sent.Skip(1).SequenceEqual(SeasonalityMasks.Defaults.Skip(2).Select(mask => SeasonalityMasks.Build(keyword.Phrase, mask))) &&
             sent.Count == 3, "resume sends only the masks with no stored response");
-        Assert(summary.Contains("Проверено масок: 4") && summary.Contains("Обновлено ячеек частот: 4") &&
+        Assert(summary.Contains("Проверено масок 4 из 4.") && summary.Contains("Обновлено ячеек частот: 4") &&
             reopenedStore.Pending() == null && reopenedStore.Read().Count(item => item.RunId == run.Id) == 4,
             "preserve one run and all four results, then clear the finished checkpoint");
 
@@ -656,7 +657,7 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
             var fieldStyle = (Style)window.Resources[typeof(ComboBox)];
             var background = fieldStyle.Setters.OfType<Setter>().Single(setter => setter.Property == Control.BackgroundProperty);
             Assert(((SolidColorBrush)background.Value).Color == Colors.White, "white fields");
-            var title = (WordstatTitleBar)((DockPanel)window.Content).Children[0];
+            var title = (WordstatTitleBar)DialogFrame(window).Children[0];
             Assert(((SolidColorBrush)title.Background).Color == Color.FromRgb(89, 131, 213), "blue title bar");
             var buttons = ((StackPanel)title.Children[0]).Children.OfType<Button>().ToArray();
             Assert(buttons.Select(AutomationProperties.GetName).SequenceEqual(new[] { "Свернуть", "Развернуть", "Закрыть" }),
@@ -738,7 +739,16 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
 
     private static StackPanel DialogControls(SeasonalityWindow window)
     {
-        return (StackPanel)((DockPanel)((DockPanel)window.Content).Children[1]).Children[0];
+        return (StackPanel)((DockPanel)DialogFrame(window).Children[1]).Children[0];
+    }
+
+    private static DockPanel DialogFrame(Window window)
+    {
+        var frame = (Border)window.Content;
+        Assert(frame.BorderThickness == new Thickness(1), "one-pixel window border");
+        if (!SystemParameters.HighContrast)
+            Assert(((SolidColorBrush)frame.BorderBrush).Color == Color.FromRgb(221, 221, 221), "light-gray window border");
+        return (DockPanel)frame.Child;
     }
 
     private static void Assert(bool condition, string description)
