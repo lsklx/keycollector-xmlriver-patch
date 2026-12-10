@@ -38,12 +38,13 @@ internal sealed class QuickSerpWindow : Window
     private CancellationTokenSource running;
 
     internal QuickSerpWindow(SeasonalityStore keywords, QuickSerpProject project, SimpleClientProvider provider,
-        int[] groupIds, string groupName, Func<Task> refresh)
+        int[] groupIds, string groupName, Func<Task> refresh, string regionPreferences)
     {
         this.keywords = keywords;
         this.project = project;
         this.provider = provider;
         this.refresh = refresh;
+        region.Remember(this, regionPreferences);
         activeGroupIds = new HashSet<long>((groupIds ?? new int[0]).Select(id => (long)id));
         scope = Choices(string.IsNullOrWhiteSpace(groupName) ? "Активная группа" : "Активная: " + groupName, "Весь проект");
 

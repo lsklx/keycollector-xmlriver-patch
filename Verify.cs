@@ -57,6 +57,7 @@ internal static class Verify
         Assert(RegionPicker.FormatRegions("2,213", null, new[] { moscow }) == "213,2", "legacy ID entry and deduplication");
         Assert(RegionPicker.FormatRegions(regions[0].Name, regions[0], new RegionPicker.Entry[0]) == "", "all regions");
         Throws<ArgumentException>(() => RegionPicker.FormatRegions("Неизвестный регион", null, new RegionPicker.Entry[0]));
+        CheckRegionPreferences(work);
         var tops = WordstatData.Parse("{\"associations\":[{\"isAssociations\":true,\"value\":\"10072\",\"text\":\"дядя вова +мы +с +тобой\"}]," +
             "\"popular\":[{\"isAssociations\":false,\"value\":\"20\",\"text\":\"вовочка дюймовочкин\"}]}");
         Assert(WordstatData.Page(tops.Associations, 1)["дядя вова +мы +с +тобой"] == 10072 &&
@@ -145,6 +146,43 @@ INSERT INTO Module_YandexWordstat VALUES(5,0,2,1,NULL),(9,2,2,2,2);";
             Assert(emptyControls.Children.OfType<TextBlock>().Single().Text.Contains("Запросов к XMLRiver: до 0. Стоимость: до 0 ₽"),
                 "empty active group does not include other groups");
             emptyGroup.Close();
+        }
+    }
+
+    private static void CheckRegionPreferences(string work)
+    {
+        string path = Path.Combine(work, "verify-region-" + Guid.NewGuid().ToString("N") + ".txt");
+        try
+        {
+            var picker = new RegionPicker(false);
+            var window = new Window { Content = picker };
+            picker.Remember(window, path);
+            var selector = ((StackPanel)picker.Children[0]).Children.OfType<ComboBox>().Single();
+            selector.SelectedItem = selector.Items.Cast<RegionPicker.Entry>().Single(entry => entry.Id == 213);
+            window.Close();
+            Assert(File.ReadAllText(path) == "213", "save selected SERP region on close");
+
+            var reopened = new RegionPicker(false);
+            var reopenedWindow = new Window { Content = reopened };
+            reopened.Remember(reopenedWindow, path);
+            var reopenedSelector = ((StackPanel)reopened.Children[0]).Children.OfType<ComboBox>().Single();
+            Assert(reopened.GetRegionList() == "213" && ((RegionPicker.Entry)reopenedSelector.SelectedItem).Id == 213,
+                "restore saved region as a catalog selection");
+            reopenedSelector.SelectedIndex = 0;
+            reopenedWindow.Close();
+            Assert(File.ReadAllText(path) == "", "remember all regions");
+
+            File.WriteAllText(path, "213,2");
+            var multiple = new RegionPicker();
+            var multipleWindow = new Window { Content = multiple };
+            multiple.Remember(multipleWindow, path);
+            Assert(multiple.GetRegionList() == "213,2" && ((WrapPanel)multiple.Children[1]).Children.Count == 1,
+                "restore all saved regions and pinned choices");
+            multipleWindow.Close();
+        }
+        finally
+        {
+            File.Delete(path);
         }
     }
 

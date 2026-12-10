@@ -76,11 +76,13 @@ internal sealed class SeasonalityWindow : Window
     private readonly GroupChoice activeGroup;
 
     internal SeasonalityWindow(IProjectManager project, SimpleClientProvider provider, bool previousMonth = false,
-        Func<Task> refreshFrequencies = null, int[] activeGroupIds = null, string activeGroupName = null)
+        Func<Task> refreshFrequencies = null, int[] activeGroupIds = null, string activeGroupName = null, string regionPreferences = null)
     {
         this.provider = provider;
         this.previousMonth = previousMonth;
         this.refreshFrequencies = refreshFrequencies;
+        if (regionPreferences != null)
+            regions.Remember(this, regionPreferences);
         store = new SeasonalityStore(project);
         var activeIds = (activeGroupIds ?? new int[0]).Distinct().Select(id => (long)id).ToArray();
         if (activeIds.Length == 0)

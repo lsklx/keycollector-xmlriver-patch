@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -26,9 +27,11 @@ internal sealed class RegionPicker : StackPanel
     private readonly Button add = new Button { Content = "+ ещё регион", Margin = new Thickness(6, 0, 0, 0) };
     private readonly WrapPanel pinnedList = new WrapPanel { MaxWidth = 350 };
     private readonly List<Entry> pinned = new List<Entry>();
+    private readonly bool allowMultiple;
 
     internal RegionPicker(bool allowMultiple = true)
     {
+        this.allowMultiple = allowMultiple;
         entries = Catalog();
         selector = new ComboBox
         {
@@ -54,6 +57,70 @@ internal sealed class RegionPicker : StackPanel
         add.IsEnabled = false;
         selector.SelectionChanged += RegionChanged;
         add.Click += AddSelectedRegion;
+    }
+
+    internal void Remember(Window window, string path)
+    {
+        try
+        {
+            if (File.Exists(path) && new FileInfo(path).Length <= 1024)
+                Restore(File.ReadAllText(path));
+        }
+        catch (IOException error) { Program.Log("region preferences read failed type=" + error.GetType().Name); }
+        catch (UnauthorizedAccessException error) { Program.Log("region preferences read failed type=" + error.GetType().Name); }
+
+        window.Closed += (sender, args) =>
+        {
+            try
+            {
+                string value = GetRegionList();
+                if (allowMultiple || !value.Contains(","))
+                    Save(path, value);
+            }
+            catch (ArgumentException) { }
+            catch (IOException error) { Program.Log("region preferences write failed type=" + error.GetType().Name); }
+            catch (UnauthorizedAccessException error) { Program.Log("region preferences write failed type=" + error.GetType().Name); }
+        };
+    }
+
+    private void Restore(string value)
+    {
+        if (value.Length == 0 || !Regex.IsMatch(value, @"\A[0-9]+(?:,[0-9]+)*\z") ||
+            (!allowMultiple && value.Contains(",")))
+            return;
+
+        var matches = value.Split(',').Select(id => entries.FirstOrDefault(entry =>
+            entry.Id > 0 && entry.Id.ToString(CultureInfo.InvariantCulture) == id)).ToArray();
+        if (matches.Any(entry => entry == null))
+        {
+            selector.SelectedIndex = -1;
+            selector.Text = value;
+            return;
+        }
+
+        foreach (var entry in matches.Take(matches.Length - 1))
+            Pin(entry);
+        selector.SelectedItem = matches[matches.Length - 1];
+    }
+
+    private static void Save(string path, string value)
+    {
+        if (File.Exists(path) && File.ReadAllText(path) == value)
+            return;
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temporary, value);
+            if (File.Exists(path))
+                File.Replace(temporary, path, null);
+            else
+                File.Move(temporary, path);
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
     }
 
     internal static Entry[] Catalog()
@@ -111,6 +178,15 @@ internal sealed class RegionPicker : StackPanel
         var selected = selector.SelectedItem as Entry;
         if (selected == null || selected.Id <= 0 || pinned.Contains(selected))
             return;
+        Pin(selected);
+        selector.SelectedIndex = -1;
+        selector.Text = "";
+        selector.Focus();
+        selector.IsDropDownOpen = true;
+    }
+
+    private void Pin(Entry selected)
+    {
         pinned.Add(selected);
         var remove = new Button
         {
@@ -126,9 +202,5 @@ internal sealed class RegionPicker : StackPanel
             add.IsEnabled = current != null && current.Id > 0 && !pinned.Contains(current);
         };
         pinnedList.Children.Add(remove);
-        selector.SelectedIndex = -1;
-        selector.Text = "";
-        selector.Focus();
-        selector.IsDropDownOpen = true;
     }
 }

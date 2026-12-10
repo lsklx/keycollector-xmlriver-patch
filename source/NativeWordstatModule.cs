@@ -197,7 +197,7 @@ public sealed class NativeWordstatModule : AModule
             var group = groupManager.ActiveKeywordGroup as KeywordGroup;
             var window = new SeasonalityWindow(activeProject, clientProvider, previousMonth,
                 previousMonth ? (Func<Task>)RefreshFrequencies : null, groupManager.GetActiveKeywordGroupIds(),
-                group == null ? null : group.Header);
+                group == null ? null : group.Header, RegionPreferences(previousMonth ? "frequencies" : "seasonality"));
             if (Application.Current.MainWindow != null)
                 window.Owner = Application.Current.MainWindow;
             window.ShowDialog();
@@ -235,7 +235,8 @@ public sealed class NativeWordstatModule : AModule
             var groups = activeProject.KeywordGroupManager;
             var group = groups.ActiveKeywordGroup as KeywordGroup;
             var window = new QuickSerpWindow(new SeasonalityStore(activeProject), store, clientProvider,
-                groups.GetActiveKeywordGroupIds(), group == null ? null : group.Header, RefreshFrequencies);
+                groups.GetActiveKeywordGroupIds(), group == null ? null : group.Header, RefreshFrequencies,
+                RegionPreferences("quick-serp"));
             if (Application.Current.MainWindow != null)
                 window.Owner = Application.Current.MainWindow;
             window.ShowDialog();
@@ -256,6 +257,11 @@ public sealed class NativeWordstatModule : AModule
                 return service;
         }
         return null;
+    }
+
+    private static string RegionPreferences(string window)
+    {
+        return Path.Combine(KCEnvironment.KCAppDataFolder, "XMLRiverNew", "preferences", window + "-region.txt");
     }
 
     private Task RefreshFrequencies()
