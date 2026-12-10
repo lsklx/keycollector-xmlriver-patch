@@ -1,0 +1,13 @@
+/build/
+/.secrets/*
+!/.secrets/.gitignore
+*.dll
+*.exe
+*.pdb
+*.zip
+*.db
+*.kc4
+*.tkc4
+*.license
+*.log
+xmlriver-new.json

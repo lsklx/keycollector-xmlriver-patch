@@ -1,0 +1,131 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text.RegularExpressions;
+using System.Windows;
+using System.Windows.Controls;
+using KeyCollector.Module.YandexBase.Shared.Collections;
+
+internal sealed class RegionPicker : StackPanel
+{
+    internal sealed class Entry
+    {
+        public readonly int Id;
+        public string Name { get; private set; }
+
+        internal Entry(int id, string name)
+        {
+            Id = id;
+            Name = name;
+        }
+    }
+
+    private readonly Entry[] entries;
+    private readonly ComboBox selector;
+    private readonly Button add = new Button { Content = "+ ещё регион", Margin = new Thickness(6, 0, 0, 0) };
+    private readonly WrapPanel pinnedList = new WrapPanel { MaxWidth = 350 };
+    private readonly List<Entry> pinned = new List<Entry>();
+
+    internal RegionPicker()
+    {
+        entries = Catalog();
+        selector = new ComboBox
+        {
+            ItemsSource = entries,
+            DisplayMemberPath = "Name",
+            IsEditable = true,
+            IsTextSearchEnabled = true,
+            MinWidth = 205,
+            MaxWidth = 290,
+            SelectedIndex = 0,
+            ToolTip = "Начни вводить название или выбери регион из списка. Можно также ввести ID через запятую."
+        };
+        TextSearch.SetTextPath(selector, "Name");
+        System.Windows.Automation.AutomationProperties.SetName(selector, "Регион Яндекса");
+        var line = new StackPanel { Orientation = Orientation.Horizontal };
+        line.Children.Add(selector);
+        line.Children.Add(add);
+        Children.Add(line);
+        Children.Add(pinnedList);
+        add.IsEnabled = false;
+        selector.SelectionChanged += RegionChanged;
+        add.Click += AddSelectedRegion;
+    }
+
+    internal static Entry[] Catalog()
+    {
+        var regions = new YandexSERPRegionItemCollectionFactory().Create()
+            .Where(item => item.Id > 0 && !string.IsNullOrWhiteSpace(item.Header))
+            .GroupBy(item => item.Id).Select(group => group.First()).ToArray();
+        var names = new HashSet<string>(regions.GroupBy(item => item.Header, StringComparer.CurrentCultureIgnoreCase)
+            .Where(group => group.Count() > 1).Select(group => group.Key), StringComparer.CurrentCultureIgnoreCase);
+        return new[] { new Entry(0, "Все регионы") }.Concat(regions
+            .Select(item => new Entry(item.Id, names.Contains(item.Header) ? item.Header + " (" + item.Id + ")" : item.Header))
+            .OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)).ToArray();
+    }
+
+    internal string GetRegionList()
+    {
+        var selected = selector.SelectedItem as Entry;
+        return FormatRegions(selector.Text, selected, pinned);
+    }
+
+    internal static string FormatRegions(string text, Entry selected, IEnumerable<Entry> pinned)
+    {
+        string value = (text ?? "").Trim();
+        var ids = pinned.Select(item => item.Id.ToString(CultureInfo.InvariantCulture)).ToList();
+        if (selected != null && string.Equals(value, selected.Name, StringComparison.CurrentCultureIgnoreCase))
+        {
+            if (selected.Id > 0)
+                ids.Add(selected.Id.ToString(CultureInfo.InvariantCulture));
+        }
+        else if (value.Length > 0)
+        {
+            if (value.Length > 1024 || !Regex.IsMatch(value, @"\A[0-9]+(?:,[0-9]+)*\z"))
+                throw new ArgumentException("Выбери регион из списка или введи числовые ID через запятую.");
+            ids.AddRange(value.Split(','));
+        }
+        string result = string.Join(",", ids.Distinct(StringComparer.Ordinal));
+        if (result.Length > 1024)
+            throw new ArgumentException("Слишком много регионов в одном запросе.");
+        return result;
+    }
+
+    private void RegionChanged(object sender, SelectionChangedEventArgs args)
+    {
+        var selected = selector.SelectedItem as Entry;
+        if (selected != null && selected.Id == 0)
+        {
+            pinned.Clear();
+            pinnedList.Children.Clear();
+        }
+        add.IsEnabled = selected != null && selected.Id > 0 && !pinned.Contains(selected);
+    }
+
+    private void AddSelectedRegion(object sender, RoutedEventArgs args)
+    {
+        var selected = selector.SelectedItem as Entry;
+        if (selected == null || selected.Id <= 0 || pinned.Contains(selected))
+            return;
+        pinned.Add(selected);
+        var remove = new Button
+        {
+            Content = selected.Name + " ×",
+            Margin = new Thickness(0, 3, 5, 0),
+            ToolTip = "Убрать регион"
+        };
+        remove.Click += (source, ignored) =>
+        {
+            pinned.Remove(selected);
+            pinnedList.Children.Remove(remove);
+            var current = selector.SelectedItem as Entry;
+            add.IsEnabled = current != null && current.Id > 0 && !pinned.Contains(current);
+        };
+        pinnedList.Children.Add(remove);
+        selector.SelectedIndex = -1;
+        selector.Text = "";
+        selector.Focus();
+        selector.IsDropDownOpen = true;
+    }
+}

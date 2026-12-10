@@ -1,0 +1,279 @@
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Threading;
+using Castle.DynamicProxy;
+using KeyCollector.Core;
+using KeyCollector.Models;
+using KeyCollector.Module.XMLRiver.Models;
+using KeyCollector.Modules;
+using KeyCollector.Project;
+using KeyCollector.Services;
+using KeyCollector.Tasks.Decorators;
+using Ninject;
+using Ninject.Parameters;
+using Prism.Commands;
+using Prism.Ioc;
+using Prism.Modularity;
+
+[Module(ModuleName = "XMLRiverNewCompatibility", OnDemand = false)]
+[ModuleDependency("XMLRiverModule")]
+public sealed class NativeWordstatModule : AModule
+{
+	private sealed class ModuleInfoData : IModuleMetadata
+	{
+		public string Name
+		{
+			get
+			{
+				return "XMLRiver Wordstat New compatibility";
+			}
+		}
+
+		public string Description
+		{
+			get
+			{
+				return "Штатный сбор фраз XMLRiver: база и автоматическая частота с кавычками и восклицательными знаками";
+			}
+		}
+
+		public string URL
+		{
+			get
+			{
+				return "https://xmlriver.com/apiwordstatnew/apiwn-connect/";
+			}
+		}
+
+		public string Notes
+		{
+			get
+			{
+				return "Existing XMLRiver menu includes frequency command; native phrase and existing-row tasks";
+			}
+		}
+
+		public string Hash
+		{
+			get
+			{
+				return "d620ec37d49445fba2178b8497941c90";
+			}
+		}
+
+		public string Version
+		{
+			get
+			{
+				return "1.3-rc";
+			}
+		}
+	}
+
+	private readonly ModuleInfoData metadata = new ModuleInfoData();
+
+	private bool bound;
+
+	private ExistingXmlRiverMenu menuExtension;
+
+	private ExistingMenuActivation menuActivation;
+
+    private IProjectManager activeProject;
+    private SimpleClientProvider clientProvider;
+
+	public override string Name
+	{
+		get
+		{
+			return "XMLRiverNewCompatibility";
+		}
+	}
+
+	public override IModuleMetadata Metadata
+	{
+		get
+		{
+			return metadata;
+		}
+	}
+
+	public NativeWordstatModule(IKernel kernel)
+		: base(kernel)
+	{
+	}
+
+	protected override void InitializeKernel()
+	{
+	}
+
+	public override void OnInitialized(IContainerProvider containerProvider)
+	{
+		base.OnInitialized(containerProvider);
+		Bind();
+		ScheduleMenuAttachment();
+	}
+
+	public override void OnAfterProjectLoaded(IProjectManager projectManager)
+	{
+        activeProject = projectManager;
+		Bind();
+		ScheduleMenuAttachment();
+	}
+
+	private void ScheduleMenuAttachment()
+	{
+		Application current = Application.Current;
+		if (current == null || current.Dispatcher.HasShutdownStarted)
+		{
+			return;
+		}
+		current.Dispatcher.BeginInvoke((Action)(() =>
+		{
+			try
+			{
+				IRibbonManager manager = Kernel.Get<IUIComponentService>(new IParameter[0]).RibbonManager;
+				if (menuActivation == null)
+				{
+					menuActivation = new ExistingMenuActivation(manager.Ribbon, () =>
+					{
+						AttachMenu(manager);
+					});
+				}
+				menuActivation.Start();
+			}
+			catch (Exception ex)
+			{
+				Program.Log("existing XMLRiver menu attachment failed type=" + ex.GetType().Name);
+			}
+		}), DispatcherPriority.ApplicationIdle);
+	}
+
+	private void AttachMenu(IRibbonManager manager)
+	{
+		try
+		{
+			if (menuExtension == null)
+			{
+				AModule aModule = Kernel.Get<IModuleController>(new IParameter[0]).AttachedModules.FirstOrDefault((AModule m) => m.GetType().FullName == "KeyCollector.Module.XMLRiver.XMLRiverModule");
+				if (aModule == null)
+				{
+					return;
+				}
+				ICommand phrases = (ICommand)aModule.GetType().GetProperty("OpenKeywordsParsingDialogCommand").GetValue(aModule, null);
+				menuExtension = new ExistingXmlRiverMenu(manager, phrases, new DelegateCommand(() => ShowWordstatWindow(true)),
+                    seasonality: new DelegateCommand(() => ShowWordstatWindow(false)));
+			}
+			menuExtension.Start();
+		}
+		catch (Exception ex)
+		{
+			Program.Log("deferred existing XMLRiver menu attachment failed type=" + ex.GetType().Name);
+		}
+	}
+
+    private void ShowWordstatWindow(bool previousMonth)
+    {
+        if (activeProject == null || clientProvider == null)
+        {
+            MessageBox.Show("Открой проект Key Collector.", "Сезонность XMLRiver");
+            return;
+        }
+        try
+        {
+            var groupManager = activeProject.KeywordGroupManager;
+            var group = groupManager.ActiveKeywordGroup as KeywordGroup;
+            var window = new SeasonalityWindow(activeProject, clientProvider, previousMonth,
+                previousMonth ? (Func<Task>)RefreshFrequencies : null, groupManager.GetActiveKeywordGroupIds(),
+                group == null ? null : group.Header);
+            if (Application.Current.MainWindow != null)
+                window.Owner = Application.Current.MainWindow;
+            window.ShowDialog();
+        }
+        catch (Exception error)
+        {
+            Program.Log("XMLRiver batch window failed type=" + error.GetType().Name);
+            MessageBox.Show("Не удалось открыть окно XMLRiver: " + error.GetType().Name + ".", "XMLRiver");
+        }
+    }
+
+    private Task RefreshFrequencies()
+    {
+        var manager = Kernel.TryGet<IKeywordsManager>();
+        return manager == null ? Task.FromResult(false) : manager.RefreshDataProviderAndDataSourceCollectionDataAsync();
+    }
+
+	private void Bind()
+	{
+		if (bound)
+		{
+			return;
+		}
+		Program.SetLogDirectory(Path.Combine(KCEnvironment.KCAppDataFolder, "XMLRiverNew", "logs"));
+		AModule aModule = Kernel.Get<IModuleController>(new IParameter[0]).AttachedModules.FirstOrDefault((AModule m) => m.GetType().FullName == "KeyCollector.Module.XMLRiver.XMLRiverModule");
+		if (aModule == null)
+		{
+			Program.Log("native module waiting for XMLRiver");
+			return;
+		}
+		IKernel kernel = (IKernel)typeof(AModule).GetProperty("Kernel", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(aModule, null);
+		IXMLRiverSettings settings = kernel.Get<IXMLRiverSettings>(new IParameter[0]);
+		if (settings.MaxBaseFrequencyWhenParsingKeywords <= 0)
+		{
+			settings.MaxBaseFrequencyWhenParsingKeywords = 1000000L;
+		}
+		if (settings.MaxPageIndexToParse <= 0)
+		{
+			settings.MaxPageIndexToParse = 40;
+		}
+		NormalizeUrl(settings);
+		INotifyPropertyChanged notifyPropertyChanged = settings as INotifyPropertyChanged;
+		if (notifyPropertyChanged != null)
+		{
+			notifyPropertyChanged.PropertyChanged += (object sender, PropertyChangedEventArgs args) =>
+			{
+				if (args.PropertyName == "WordstatAPIURL")
+				{
+					NormalizeUrl(settings);
+				}
+			};
+		}
+		Type type = aModule.GetType().Assembly.GetType("KeyCollector.Module.XMLRiver.Services.IXMLRiver", true);
+		SimpleClientProvider provider = new SimpleClientProvider(settings);
+        clientProvider = provider;
+		object value = new ProxyGenerator().CreateInterfaceProxyWithoutTarget(type, new NativeWordstatInterceptor(provider));
+		kernel.Rebind(type).ToConstant(value);
+		Type type2 = aModule.GetType().Assembly.GetType("KeyCollector.Module.XMLRiver.Parsing.Keywords.IKeywordsParsingSettingsFactory", true);
+		object target = kernel.Get(type2);
+		kernel.Rebind(type2).ToConstant(new ProxyGenerator().CreateInterfaceProxyWithTarget(type2, target, new NativeTaskSettingsInterceptor()));
+		Type type3 = aModule.GetType().Assembly.GetType("KeyCollector.Module.XMLRiver.Parsing.Keywords.IKeywordsParserFactory", true);
+		object target2 = kernel.Get(type3);
+		kernel.Rebind(type3).ToConstant(new ProxyGenerator().CreateInterfaceProxyWithTarget(type3, target2, new AutoStrictParserFactory(provider)));
+		Type type4 = aModule.GetType().Assembly.GetType("KeyCollector.Module.XMLRiver.Parsing.KeywordDashboard.IKeywordDashboardParserFactory", true);
+		object target3 = kernel.Get(type4);
+		kernel.Rebind(type4).ToConstant(new ProxyGenerator().CreateInterfaceProxyWithTarget(type4, target3, new ExistingKeywordParserFactory(provider)));
+		IParsingTaskFactory target4 = kernel.Get<IParsingTaskFactory>(new IParameter[0]);
+		kernel.Rebind<IParsingTaskFactory>().ToConstant(new ProxyGenerator().CreateInterfaceProxyWithTarget(target4, new ExistingKeywordQueueCompatibility()));
+		bound = true;
+		Program.Log("native XMLRiver service registered; phrase parsing and existing-keyword frequencies; max frequency=" + settings.MaxBaseFrequencyWhenParsingKeywords + " pages=" + settings.MaxPageIndexToParse);
+	}
+
+	private static void NormalizeUrl(IXMLRiverSettings settings)
+	{
+		Uri result;
+		if (Uri.TryCreate(settings.WordstatAPIURL, UriKind.Absolute, out result) && result.Host == "xmlriver.com" && result.AbsolutePath == "/wordstat/new/json")
+		{
+			UriBuilder uriBuilder = new UriBuilder(result);
+			uriBuilder.Scheme = "https";
+			uriBuilder.Port = -1;
+			uriBuilder.Path = "/wordstat/json";
+			UriBuilder uriBuilder2 = uriBuilder;
+			settings.WordstatAPIURL = uriBuilder2.Uri.AbsoluteUri;
+		}
+	}
+}
