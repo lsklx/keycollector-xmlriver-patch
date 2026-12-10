@@ -17,6 +17,10 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Castle.DynamicProxy;
 using Infragistics.Windows.DataPresenter;
+using KeyCollector.Module.SERP.Shared.Models;
+using KeyCollector.Module.SERP.Shared.Models.Data;
+using KeyCollector.Module.SERP.Shared.Models.Position;
+using KeyCollector.Module.SERP.Shared.Parsing;
 using KeyCollector.Project;
 using KeyCollector.Providers;
 using KeyCollector.Providers.Model;
@@ -49,6 +53,7 @@ internal static class Verify
         try
         {
             Check(args[1]);
+            VerifyNativeSerpCounters(installation);
             Console.WriteLine("OK: native region catalog and mapping, four masks, month/week/day ranges, GET encoding, offline XMLRiver parsing, rejection of API errors, project storage, window palette and initialization.");
         }
         catch (Exception error)
@@ -236,6 +241,8 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
             emptyGroup.Close();
             VerifySeasonalityResume(project, store, keyword);
             VerifyQuickSerpResume(project, store, work);
+            VerifyQuickSerpPositionWrites(keyword);
+            VerifyQuickSerpSitePreference(store, project, work);
             VerifyModelessTools(project, store, work);
         }
     }
@@ -327,6 +334,141 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
             }, saved => { }, CancellationToken.None);
         Assert(sent.SequenceEqual(new[] { 1, 2 }) && written.SequenceEqual(rows.Select(row => row.Id)) &&
             reopened.Pending() == null, "finish the same job without resending the cached page or rewriting complete phrases");
+    }
+
+    private static void VerifyQuickSerpPositionWrites(SeasonalityKeyword keyword)
+    {
+        var sent = new List<int>();
+        var request = new QuickSerpRequest(QuickSerpSource.YandexLive, 30, "213", "ru", "ru", "desktop", "example.ru", false);
+        var result = QuickSerpResult.Collect(request, keyword.Phrase, (query, phrase, page, token) =>
+        {
+            sent.Add(page);
+            var url = page == 0 ? "https://other.example/" : "https://example.ru/page";
+            var item = new QuickSerpItem(page * 10 + 1, new Uri(url), "Title", "Snippet");
+            return new QuickSerpPage(new[] { item }, 10, 123);
+        }, CancellationToken.None);
+        Assert(sent.SequenceEqual(new[] { 0, 1 }), "position lookup stops after finding the target page");
+
+        var positions = new List<SERPPositionInfo>();
+        var entries = new List<SERPDataInfo>();
+        var generator = new ProxyGenerator();
+        var manager = generator.CreateInterfaceProxyWithoutTarget<ISERPParsingProjectManager>(new Stub(call =>
+        {
+            switch (call.Method.Name)
+            {
+                case "GetLastSERPPosition": call.ReturnValue = 15; break;
+                case "WriteSERPPositionToProject": positions.Add((SERPPositionInfo)call.Arguments[0]); break;
+                case "WriteSERPDataToProject": entries.Add((SERPDataInfo)call.Arguments[0]); break;
+                default: throw new NotSupportedException(call.Method.Name);
+            }
+        }));
+        var factory = generator.CreateInterfaceProxyWithoutTarget<ISERPParsingProjectManagerFactory>(new Stub("Create", () => manager));
+        var engine = (ISearchEngineInfo)generator.CreateInterfaceProxyWithoutTarget(typeof(ISERPDataSupportedSearchEngineInfo),
+            new[] { typeof(ISERPPositionSupportedSearchEngineInfo) });
+        int calculations = 0;
+        var project = new QuickSerpProject(null, null, factory, engine, () => (data, phrase) =>
+        {
+            calculations++;
+            Assert(phrase == keyword.Phrase, "pass the original project phrase to the SERP calculator");
+            return new SERPCalculatedData(data.DocsCount.Value, 1, 0, data.Results);
+        });
+
+        project.Writer(null, true, false)(keyword, result);
+        Assert(positions.Count == 1 && entries.Count == 0 && calculations == 0, "positions only when secondary SERP data is disabled");
+        var writeWithSerp = project.Writer(null, true, true);
+        writeWithSerp(keyword, result);
+        Assert(positions.Count == 2 && positions.Last().Position == 11 && positions.Last().PreviousPosition == 15 &&
+            positions.Last().URL == "https://example.ru/page", "persist the position and the matched URL");
+        var entry = entries.Single();
+        Assert(entry.SecondaryData && entry.CalculatedData.MainPagesCount == 1 && entry.CalculatedData.TitlesWithKeywordFoundCount == 0 &&
+            entry.TaskKeywordItem.KeywordId == keyword.Id &&
+            entry.Data.DocsCount == 123 && entry.Data.Results.Select(item => item.Index).SequenceEqual(new[] { 1, 11 }),
+            "write already fetched pages with both calculated counters as native secondary data");
+
+        result.Match = null;
+        writeWithSerp(keyword, result);
+        Assert(!positions.Last().Position.HasValue && entries.Count == 2, "save fetched SERP pages even if the target is missing");
+        writeWithSerp(keyword, new QuickSerpResult());
+        Assert(positions.Count == 4 && entries.Count == 2, "skip writing an empty secondary SERP");
+        project.Writer(null, false, false)(keyword, result);
+        Assert(positions.Count == 4 && entries.Count == 3 && !entries.Last().SecondaryData && entries.Last().CalculatedData != null,
+            "write explicit top collection with calculated counters as primary data");
+    }
+
+    private static void VerifyNativeSerpCounters(string installation)
+    {
+        var native = Assembly.LoadFrom(Path.Combine(installation, "Modules", "Modules", "Module.SERP.dll"));
+        var settings = new SERPDataCounterCalculationSettingsData { IgnoreWordsForm = false, Range = 10 };
+        var generator = new ProxyGenerator();
+        var preferences = generator.CreateInterfaceProxyWithoutTarget<ISERPDataSettings>(new Stub("get_CalculationSettings", () => settings));
+        var keywordProcessor = generator.CreateInterfaceProxyWithoutTarget<IKeywordProcessor>(new Stub(call =>
+        {
+            switch (call.Method.Name)
+            {
+                case "KeywordContains":
+                    call.ReturnValue = ((string)call.Arguments[0]).IndexOf("станок", StringComparison.OrdinalIgnoreCase) >= 0;
+                    break;
+                case "GetFilteredKeyword_NoCache": call.ReturnValue = call.Arguments[0]; break;
+                default: throw new NotSupportedException(call.Method.Name);
+            }
+        }));
+        var factory = generator.CreateInterfaceProxyWithoutTarget<IKeywordProcessorFactory>(new Stub("Create", () => keywordProcessor));
+        var type = native.GetType("KeyCollector.Module.SERP.Services.Data.SERPDataCalculationService", true);
+        var calculator = Activator.CreateInstance(type, preferences, factory);
+        var items = new[] { new SERPResultItem("https://example.ru/", "Купить станок", "Description", 1) }
+            .Concat(Enumerable.Range(2, 9).Select(index => new SERPResultItem("https://other.ru/catalog/" + index, "Каталог", "Description", index)))
+            .Concat(new[] { new SERPResultItem("https://third.ru/", "Станок", "Description", 11) }).ToArray();
+        var data = new SERPData(123);
+        data.SetPageItemsBorder(1, 11);
+        data.AddResults(items);
+        var calculate = type.GetMethod("CalculateSERPData");
+        var primary = (SERPCalculatedData)calculate.Invoke(calculator, new object[] { data, "станок", false });
+        Assert(primary.MainPagesCount == 2 && primary.TitlesWithKeywordFoundCount == 2 && primary.Results.Count() == 11,
+            "the real Key Collector calculator returns counts and full SERP");
+        var shortResult = new SERPData(123);
+        shortResult.SetPageItemsBorder(1, 3);
+        shortResult.AddResults(items.Take(3));
+        var secondary = (SERPCalculatedData)calculate.Invoke(calculator, new object[] { shortResult, "станок", true });
+        var calculated = (SERPCalculatedData)calculate.Invoke(calculator, new object[] { shortResult, "станок", false });
+        Assert(!secondary.MainPagesCount.HasValue && !secondary.TitlesWithKeywordFoundCount.HasValue,
+            "native secondary calculation can leave both counters blank on a partially fetched SERP");
+        Assert(calculated.MainPagesCount == 1 && calculated.TitlesWithKeywordFoundCount == 1,
+            "calculate both counters for the available results before saving secondary SERP data");
+    }
+
+    private static void VerifyQuickSerpSitePreference(SeasonalityStore keywords, IProjectManager project, string work)
+    {
+        string path = Path.Combine(work, "verify-site-" + Guid.NewGuid().ToString("N") + ".txt");
+        var jobs = new QuickSerpJobStore(project);
+        Func<QuickSerpWindow> open = () => new QuickSerpWindow(keywords, jobs, null, null, new[] { 1 }, "QA", null,
+            Path.Combine(work, "test-quick-serp-region.txt"), sitePreferences: path);
+        Func<QuickSerpWindow, TextBox> site = window =>
+        {
+            var body = (StackPanel)DialogFrame(window).Children[1];
+            var options = body.Children.OfType<StackPanel>().First();
+            return options.Children.OfType<DockPanel>().SelectMany(row => row.Children.OfType<StackPanel>())
+                .SelectMany(row => row.Children.OfType<TextBox>()).Single(text => AutomationProperties.GetName(text) == "Домен сайта");
+        };
+        try
+        {
+            var first = open();
+            site(first).Text = "https://example.ru/catalog/";
+            first.Close();
+            Assert(File.ReadAllText(path) == "example.ru", "remember the site hostname on close");
+            var reopened = open();
+            Assert(site(reopened).Text == "example.ru", "restore the site domain on reopening");
+            site(reopened).Text = "invalid host";
+            reopened.Close();
+            Assert(File.ReadAllText(path) == "example.ru", "keep the last valid domain after an invalid edit");
+            var cleared = open();
+            site(cleared).Clear();
+            cleared.Close();
+            Assert(File.ReadAllText(path) == "", "remember that the domain was cleared");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     private static void VerifySeasonalityResume(IProjectManager project, SeasonalityStore store, SeasonalityKeyword keyword)
@@ -766,14 +908,14 @@ FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
 
     private sealed class Stub : IInterceptor
     {
-        private readonly string member;
-        private readonly Func<object> result;
-        public Stub(string member, Func<object> result) { this.member = member; this.result = result; }
-        public void Intercept(IInvocation call)
+        private readonly Action<IInvocation> invoke;
+        public Stub(Action<IInvocation> invoke) { this.invoke = invoke; }
+        public Stub(string member, Func<object> result) : this(call =>
         {
             if (call.Method.Name != member)
                 throw new NotSupportedException(call.Method.Name);
             call.ReturnValue = result();
-        }
+        }) { }
+        public void Intercept(IInvocation call) { invoke(call); }
     }
 }

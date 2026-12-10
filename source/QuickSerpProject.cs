@@ -10,18 +10,22 @@ using KeyCollector.Project.Models;
 
 internal sealed class QuickSerpProject
 {
+    internal delegate SERPCalculatedData CalculateMetrics(SERPData data, string phrase);
+
     private readonly IProjectManager project;
     private readonly IParsingProjectManagerFactory parsingFactory;
     private readonly ISERPParsingProjectManagerFactory serpFactory;
     private readonly ISearchEngineInfo engine;
+    private readonly Func<CalculateMetrics> createCalculator;
 
     internal QuickSerpProject(IProjectManager project, IParsingProjectManagerFactory parsingFactory,
-        ISERPParsingProjectManagerFactory serpFactory, ISearchEngineInfo engine)
+        ISERPParsingProjectManagerFactory serpFactory, ISearchEngineInfo engine, Func<CalculateMetrics> createCalculator)
     {
         this.project = project;
         this.parsingFactory = parsingFactory;
         this.serpFactory = serpFactory;
         this.engine = engine;
+        this.createCalculator = createCalculator;
     }
 
     internal IParsingProjectManager Open()
@@ -29,33 +33,33 @@ internal sealed class QuickSerpProject
         return parsingFactory.Create(project);
     }
 
-    internal Action<SeasonalityKeyword, QuickSerpResult> Writer(IParsingProjectManager parsing, bool positions)
+    internal Action<SeasonalityKeyword, QuickSerpResult> Writer(IParsingProjectManager parsing, bool positions, bool secondaryData)
     {
         var manager = serpFactory.Create(parsing);
-        if (positions)
-        {
-            var supported = (ISERPPositionSupportedSearchEngineInfo)engine;
-            return (row, result) =>
-            {
-                var previous = manager.GetLastSERPPosition(row.Id, supported);
-                var match = result.Match;
-                manager.WriteSERPPositionToProject(new SERPPositionInfo(Keyword(row),
-                    match == null ? (int?)null : match.Position, previous,
-                    match == null ? null : match.Url.AbsoluteUri), supported);
-            };
-        }
-
-        var dataEngine = (ISERPDataSupportedSearchEngineInfo)engine;
+        var calculate = !positions || secondaryData ? createCalculator() : null;
         return (row, result) =>
         {
+            var keyword = Keyword(row);
+            if (positions)
+            {
+                var supported = (ISERPPositionSupportedSearchEngineInfo)engine;
+                var previous = manager.GetLastSERPPosition(row.Id, supported);
+                var match = result.Match;
+                manager.WriteSERPPositionToProject(new SERPPositionInfo(keyword,
+                    match == null ? (int?)null : match.Position, previous,
+                    match == null ? null : match.Url.AbsoluteUri), supported);
+                if (calculate == null || result.Items.Count == 0)
+                    return;
+            }
+
             var items = result.Items.Select(item =>
                 new SERPResultItem(item.Url.AbsoluteUri, item.Title, item.Snippet, item.Position)).ToArray();
             var data = new SERPData(result.DocsCount.GetValueOrDefault());
             if (items.Length > 0)
                 data.SetPageItemsBorder(items[0].Index, items[items.Length - 1].Index);
             data.AddResults(items);
-            var calculated = new SERPCalculatedData(result.DocsCount.GetValueOrDefault(), null, null, items);
-            manager.WriteSERPDataToProject(new SERPDataInfo(Keyword(row), data, false) { CalculatedData = calculated }, dataEngine);
+            var entry = new SERPDataInfo(keyword, data, positions) { CalculatedData = calculate(data, row.Phrase) };
+            manager.WriteSERPDataToProject(entry, (ISERPDataSupportedSearchEngineInfo)engine);
         };
     }
 

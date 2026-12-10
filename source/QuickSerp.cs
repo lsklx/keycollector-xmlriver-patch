@@ -39,18 +39,22 @@ internal sealed class QuickSerpRequest
         Language = language;
         Device = device;
         IncludeSubdomains = includeSubdomains;
-        if (!string.IsNullOrWhiteSpace(target))
-        {
-            Uri uri;
-            string value = target.Trim();
-            if (!value.Contains("://"))
-                value = "https://" + value;
-            if (!Uri.TryCreate(value, UriKind.Absolute, out uri) ||
-                (uri.Scheme != "https" && uri.Scheme != "http") || uri.HostNameType != UriHostNameType.Dns ||
-                !uri.IdnHost.Contains(".") || uri.UserInfo.Length != 0)
-                throw new ArgumentException("Укажи домен сайта, например example.ru.");
-            TargetHost = uri.IdnHost.TrimEnd('.');
-        }
+        TargetHost = NormalizeTargetHost(target);
+    }
+
+    internal static string NormalizeTargetHost(string target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+            return null;
+        Uri uri;
+        string value = target.Trim();
+        if (!value.Contains("://"))
+            value = "https://" + value;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out uri) ||
+            (uri.Scheme != "https" && uri.Scheme != "http") || uri.HostNameType != UriHostNameType.Dns ||
+            !uri.IdnHost.Contains(".") || uri.UserInfo.Length != 0)
+            throw new ArgumentException("Укажи домен сайта, например example.ru.");
+        return uri.IdnHost.TrimEnd('.');
     }
 
     public int PageSize { get { return Source == QuickSerpSource.YandexXml ? Depth : 10; } }

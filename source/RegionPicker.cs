@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -63,26 +62,11 @@ internal sealed class RegionPicker : StackPanel
 
     internal void Remember(Window window, string path)
     {
-        try
+        ToolPreference.Remember(window, path, Restore, () =>
         {
-            if (File.Exists(path) && new FileInfo(path).Length <= 1024)
-                Restore(File.ReadAllText(path));
-        }
-        catch (IOException error) { Program.Log("region preferences read failed type=" + error.GetType().Name); }
-        catch (UnauthorizedAccessException error) { Program.Log("region preferences read failed type=" + error.GetType().Name); }
-
-        window.Closed += (sender, args) =>
-        {
-            try
-            {
-                string value = GetRegionList();
-                if (allowMultiple || !value.Contains(","))
-                    Save(path, value);
-            }
-            catch (ArgumentException) { }
-            catch (IOException error) { Program.Log("region preferences write failed type=" + error.GetType().Name); }
-            catch (UnauthorizedAccessException error) { Program.Log("region preferences write failed type=" + error.GetType().Name); }
-        };
+            string value = GetRegionList();
+            return allowMultiple || !value.Contains(",") ? value : null;
+        });
     }
 
     private void Restore(string value)
@@ -103,26 +87,6 @@ internal sealed class RegionPicker : StackPanel
         foreach (var entry in matches.Take(matches.Length - 1))
             Pin(entry);
         selector.SelectedItem = matches[matches.Length - 1];
-    }
-
-    private static void Save(string path, string value)
-    {
-        if (File.Exists(path) && File.ReadAllText(path) == value)
-            return;
-        Directory.CreateDirectory(Path.GetDirectoryName(path));
-        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            File.WriteAllText(temporary, value);
-            if (File.Exists(path))
-                File.Replace(temporary, path, null);
-            else
-                File.Move(temporary, path);
-        }
-        finally
-        {
-            File.Delete(temporary);
-        }
     }
 
     internal static Entry[] Catalog()

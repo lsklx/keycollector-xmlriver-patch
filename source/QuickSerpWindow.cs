@@ -16,6 +16,7 @@ internal sealed class QuickSerpWindow : Window
     private readonly QuickSerpProject project;
     private readonly SimpleClientProvider provider;
     private readonly Func<Task> refresh;
+    private readonly Func<bool> writeSecondaryData;
     private readonly SeasonalityStore keywords;
     private readonly QuickSerpJobStore jobs;
     private readonly HashSet<long> activeGroupIds;
@@ -46,16 +47,23 @@ internal sealed class QuickSerpWindow : Window
     private bool closeAfterStop;
 
     internal QuickSerpWindow(SeasonalityStore keywords, QuickSerpJobStore jobs, QuickSerpProject project, SimpleClientProvider provider,
-        int[] groupIds, string groupName, Func<Task> refresh, string regionPreferences)
+        int[] groupIds, string groupName, Func<Task> refresh, string regionPreferences, Func<bool> writeSecondaryData = null,
+        string sitePreferences = null)
     {
         this.keywords = keywords;
         this.jobs = jobs;
         this.project = project;
         this.provider = provider;
         this.refresh = refresh;
+        this.writeSecondaryData = writeSecondaryData;
         timings = jobs.ReadTimings();
         LoadPending();
         region.Remember(this, regionPreferences);
+        if (pending != null && pending.Job.TargetHost != null)
+            site.Text = pending.Job.TargetHost;
+        if (sitePreferences != null)
+            ToolPreference.Remember(this, sitePreferences, text => site.Text = QuickSerpRequest.NormalizeTargetHost(text) ?? "",
+                () => QuickSerpRequest.NormalizeTargetHost(site.Text) ?? "");
         activeGroupIds = new HashSet<long>((groupIds ?? new int[0]).Select(id => (long)id));
         scope = Choices(string.IsNullOrWhiteSpace(groupName) ? "Активная группа" : "Активная: " + groupName, "Весь проект");
 
@@ -244,11 +252,13 @@ internal sealed class QuickSerpWindow : Window
         try
         {
             var client = provider.Client;
+            bool positions = task.Job.TargetHost != null;
+            bool secondaryData = positions && writeSecondaryData != null && writeSecondaryData();
             await Task.Run(() =>
             {
                 using (var parsing = project.Open())
                 {
-                    var write = project.Writer(parsing, task.Job.TargetHost != null);
+                    var write = project.Writer(parsing, positions, secondaryData);
                     elapsed.Start();
                     try
                     {

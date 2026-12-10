@@ -403,12 +403,29 @@ public sealed class NativeWordstatModule : AModule
                 !engines.TryGetProjectSearchEngineInfo("Yandex", out engine) ||
                 !(engine is ISERPDataSupportedSearchEngineInfo) || !(engine is ISERPPositionSupportedSearchEngineInfo))
                 throw new InvalidOperationException("Native Yandex SERP services unavailable.");
-            var store = new QuickSerpProject(project, parsing, serp, engine);
+            var nativeSerp = engines.GetType().Assembly;
+            var settingsType = nativeSerp.GetType("KeyCollector.Module.SERP.Models.ISERPModuleSettings");
+            var writeSecondaryData = settingsType == null ? null : settingsType.GetProperty("WriteSecondaryData");
+            var settings = writeSecondaryData == null ? null : kernels.Select(kernel => kernel.TryGet(settingsType)).FirstOrDefault(value => value != null);
+            if (settings == null)
+                Program.Log("Native SERP secondary data setting unavailable");
+            var calculatorType = nativeSerp.GetType("KeyCollector.Module.SERP.Services.Data.ISERPDataCalculationServiceFactory", true);
+            var calculatorFactory = kernels.Select(kernel => kernel.TryGet(calculatorType)).FirstOrDefault(value => value != null);
+            if (calculatorFactory == null)
+                throw new InvalidOperationException("Native SERP calculation service unavailable.");
+            var createCalculator = calculatorType.GetMethod("Create");
+            var calculate = createCalculator.ReturnType.GetMethod("CalculateSERPData");
+            var store = new QuickSerpProject(project, parsing, serp, engine, () =>
+            {
+                var calculator = createCalculator.Invoke(calculatorFactory, null);
+                return (data, phrase) => (SERPCalculatedData)calculate.Invoke(calculator, new object[] { data, phrase, false });
+            });
             var groups = project.KeywordGroupManager;
             var group = groups.ActiveKeywordGroup as KeywordGroup;
             var window = new QuickSerpWindow(new SeasonalityStore(project), new QuickSerpJobStore(project), store, clientProvider,
                 groups.GetActiveKeywordGroupIds(), group == null ? null : group.Header, () => RefreshFrequencies(project),
-                RegionPreferences("quick-serp"));
+                ToolPreferencePath("quick-serp-region"), () => settings != null && (bool)writeSecondaryData.GetValue(settings, null),
+                ToolPreferencePath("quick-serp-site"));
             serpWindows.Show(project, window, Application.Current.MainWindow);
         }
         catch (Exception error)
@@ -431,7 +448,12 @@ public sealed class NativeWordstatModule : AModule
 
     private static string RegionPreferences(string window)
     {
-        return Path.Combine(KCEnvironment.KCAppDataFolder, "XMLRiverNew", "preferences", window + "-region.txt");
+        return ToolPreferencePath(window + "-region");
+    }
+
+    private static string ToolPreferencePath(string name)
+    {
+        return Path.Combine(KCEnvironment.KCAppDataFolder, "XMLRiverNew", "preferences", name + ".txt");
     }
 
     private Task RefreshFrequencies(IProjectManager project)
