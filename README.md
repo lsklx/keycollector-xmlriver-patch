@@ -33,6 +33,21 @@ Key Collector 4 обычно находится в одной из двух па
 
 [История изменений](CHANGELOG.md)
 
+<a name="kei-fields"></a>
+
+## Системные имена колонок для формул KEI
+
+В формуле указывай `Module_XMLRiverNew_FrequencyGrid.<имя колонки>`. Например, `Module_XMLRiverNew_FrequencyGrid.XRMonthMask` возвращает частоту по своей маске `["!"]` за последний полный календарный месяц.
+
+| Маска | Последний полный месяц | Последние 12 полных месяцев | Дней с данными за 12 месяцев |
+|---|---|---|---|
+| Базовая | `XRMonthBase` | `XRYearBase` | `XRYearBaseDays` |
+| `""` | `XRMonthQuote` | `XRYearQuote` | `XRYearQuoteDays` |
+| `"!"` | `XRMonthExact` | `XRYearExact` | `XRYearExactDays` |
+| `["!"]` | `XRMonthMask` | `XRYearMask` | `XRYearMaskDays` |
+
+[Справка Key Collector по KEI](https://www.key-collector.ru/docs/tools/kei/)
+
 ## Сборка и локальная проверка
 
 Нужны Windows x64, .NET Framework 4.8 и установленный Key Collector 4.2.8295.18319. Сборка использует библиотеки локальной установки Key Collector.
