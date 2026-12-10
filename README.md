@@ -46,7 +46,7 @@ Key Collector 4 обычно находится в одной из двух па
 | `"!"` | `XRMonthExact` | `XRYearExact` | `XRYearExactDays` |
 | `["!"]` | `XRMonthMask` | `XRYearMask` | `XRYearMaskDays` |
 
-[Справка Key Collector по KEI](https://www.key-collector.ru/docs/tools/kei/)
+[Готовые формулы KEI](KEI.md) · [Справка Key Collector по KEI](https://www.key-collector.ru/docs/tools/kei/)
 
 ## Сборка и локальная проверка
 
