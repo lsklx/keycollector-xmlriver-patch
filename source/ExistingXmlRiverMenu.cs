@@ -124,7 +124,7 @@ public sealed class ExistingXmlRiverMenu
         string icon = iconSource ?? MenuIcon.GetUri(Path.Combine(KCEnvironment.KCAppDataFolder, "XMLRiverNew"));
 		if (!menuTool.Items.OfType<ButtonTool>().Any(button => object.Equals(button.Caption, Caption)))
 		{
-			ButtonTool newItem = manager.CreateButtonTool(Caption, "Parsing.PaidAPI.XMLRiver.ExistingFrequencies", icon, "Частоты за предыдущий месяц", "Выбери маски для отмеченных строк или пустых частот.", frequencies, null);
+			ButtonTool newItem = manager.CreateButtonTool(Caption, "Parsing.PaidAPI.XMLRiver.ExistingFrequencies", icon, "Частоты за выбранный период", "Выбери период и маски для отмеченных строк или пустых частот.", frequencies, null);
 			menuTool.Items.Add(newItem);
 		}
         if (seasonality != null && !menuTool.Items.OfType<ButtonTool>().Any(button => object.Equals(button.Caption, SeasonalityCaption)))

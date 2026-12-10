@@ -9,8 +9,10 @@ using System.Web;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Castle.DynamicProxy;
 using KeyCollector.Project;
 using KeyCollector.SQL;
@@ -36,8 +38,16 @@ internal static class Verify
             return null;
         };
         Environment.SetEnvironmentVariable("PATH", Path.Combine(installation, "Common") + ";" + Environment.GetEnvironmentVariable("PATH"));
-        Check(args[1]);
-        Console.WriteLine("OK: native region catalog and mapping, four masks, month/week/day ranges, GET encoding, offline XMLRiver parsing, rejection of API errors, project storage, window palette and initialization.");
+        try
+        {
+            Check(args[1]);
+            Console.WriteLine("OK: native region catalog and mapping, four masks, month/week/day ranges, GET encoding, offline XMLRiver parsing, rejection of API errors, project storage, window palette and initialization.");
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error);
+            Environment.ExitCode = 1;
+        }
     }
 
     private static void Check(string work)
@@ -56,6 +66,9 @@ internal static class Verify
         Assert(RegionPicker.FormatRegions(petersburg.Name, petersburg, new[] { moscow }) == "213,2", "multi-region selection");
         Assert(RegionPicker.FormatRegions("2,213", null, new[] { moscow }) == "213,2", "legacy ID entry and deduplication");
         Assert(RegionPicker.FormatRegions(regions[0].Name, regions[0], new RegionPicker.Entry[0]) == "", "all regions");
+        Assert(RegionPicker.DisplayRegionNames("213,2,2147483647") == "Москва, Санкт-Петербург, 2147483647" &&
+            RegionPicker.DisplayRegionNames("") == "Все регионы", "use names for saved region IDs");
+        VerifySeasonalityChart();
         Throws<ArgumentException>(() => RegionPicker.FormatRegions("Неизвестный регион", null, new RegionPicker.Entry[0]));
         CheckRegionPreferences(work);
         var tops = WordstatData.Parse("{\"associations\":[{\"isAssociations\":true,\"value\":\"10072\",\"text\":\"дядя вова +мы +с +тобой\"}]," +
@@ -65,10 +78,21 @@ internal static class Verify
         var annual = new SeasonalityPeriod("month", new DateTime(2025, 1, 1), new DateTime(2025, 12, 31));
         Assert(annual.Dates().Count() == 12, "12 months");
         Assert(new SeasonalityPeriod("week", new DateTime(2025, 1, 6), new DateTime(2025, 1, 26)).Dates().Count() == 3, "3 weeks");
-        Assert(new SeasonalityPeriod("day", new DateTime(2025, 1, 6), new DateTime(2025, 1, 8)).Dates().Count() == 3, "3 days");
+        var today = DateTime.UtcNow.AddHours(3).Date;
+        Assert(new SeasonalityPeriod("day", today.AddDays(-3), today.AddDays(-1)).Dates().Count() == 3, "3 days");
         Throws<ArgumentException>(() => new SeasonalityPeriod("month", new DateTime(2025, 1, 2), new DateTime(2025, 12, 31)));
         Throws<ArgumentException>(() => new SeasonalityPeriod("week", new DateTime(2025, 1, 7), new DateTime(2025, 1, 26)));
-        Throws<ArgumentException>(() => new SeasonalityPeriod("day", new DateTime(2025, 1, 6), new DateTime(2025, 1, 7)));
+        Throws<ArgumentException>(() => new SeasonalityPeriod("day", today.AddDays(-2), today.AddDays(-1)));
+        Throws<ArgumentException>(() => new SeasonalityPeriod("day", today.AddDays(-61), today.AddDays(-59)));
+        Assert(SeasonalityMasks.SupportsDynamics("станок +для резки", "month") &&
+            !SeasonalityMasks.SupportsDynamics("\"станок +для резки\"", "month") &&
+            !SeasonalityMasks.SupportsDynamics("[!станок !резка]", "week") &&
+            SeasonalityMasks.SupportsDynamics("[!станок !резка]", "day"), "limit advanced operators to daily history");
+        var daily = new SeasonalityPeriod("day", today.AddDays(-3), today.AddDays(-1));
+        Assert(SeasonalityMasks.CanUpdateFrequencyFromDynamics(0, annual) &&
+            Enumerable.Range(1, 3).All(index => !SeasonalityMasks.CanUpdateFrequencyFromDynamics(index, annual)) &&
+            Enumerable.Range(0, 4).All(index => SeasonalityMasks.CanUpdateFrequencyFromDynamics(index, daily)),
+            "yearly seasonality must never overwrite exact frequency columns");
         string url = "https://xmlriver.com/wordstat/new/json?user=fixture-user&key=fixture-key";
         CheckQuickSerp(url);
         Uri request = XmlRiverClient.BuildSeasonalityUri(url, ordered + " &", "213,2", "desktop", annual);
@@ -91,6 +115,8 @@ internal static class Verify
         string data = WordstatData.Json().Serialize(new { totalValue = 11, graph = new { isQueryInvalid = false, tableData = points } });
         var selectedMonth = SeasonalitySeries.Parse(data, singleMonth);
         Assert(selectedMonth.Values.Count == 1 && selectedMonth.Values["2025-03-01"] == 2, "keep only selected month from the response");
+        Assert(selectedMonth.FrequencyFor(singleMonth) == 2 && selectedMonth.PreviousMonth == 11,
+            "selected month total excludes both padding and preceding-month totalValue");
         string fixtures = Path.Combine(work, "fixtures");
         Directory.CreateDirectory(fixtures);
         File.WriteAllText(Path.Combine(fixtures, XmlRiverClient.FixtureName(ordered, "213,2", "desktop", "history:month:01.01.2025:31.12.2025")), data);
@@ -99,6 +125,11 @@ internal static class Verify
         Assert(actual.Values.Count == 12 && actual.Values["2025-01-01"] == 0 && actual.Values.Values.Sum() == 66, "monthly response, zero, sum");
         Throws<ProviderException>(() => SeasonalitySeries.Parse("{\"code\":101,\"error\":\"maintenance\"}", annual));
         var gap = SeasonalitySeries.Parse(WordstatData.Json().Serialize(new { totalValue = 11, graph = new { tableData = points.Skip(1).ToArray() } }), annual);
+        Assert(actual.FrequencyFor(annual) == 66, "frequency total for twelve months");
+        Throws<InvalidDataException>(() => gap.FrequencyFor(annual));
+        actual.Values["2025-12-01"] = (long)int.MaxValue + 1;
+        Throws<InvalidDataException>(() => actual.FrequencyFor(annual));
+        actual.Values["2025-12-01"] = 11;
         Assert(!gap.Values.ContainsKey("2025-01-01"), "missing month differs from zero");
         Throws<InvalidDataException>(() => SeasonalitySeries.Parse(WordstatData.Json().Serialize(new { totalValue = 11, graph = new { tableData = points.Concat(points.Take(1)).ToArray() } }), annual));
 
@@ -131,14 +162,44 @@ INSERT INTO Module_YandexWordstat VALUES(5,0,2,1,NULL),(9,2,2,2,2);";
             var missing = store.WithMissingFrequencies();
             Assert(missing.Count == 2 && missing.Single(value => value.Id == 5).MissingFrequencyFields == 8 &&
                 missing.Single(value => value.Id == 8).MissingFrequencyFields == 15, "missing masks and explicit zero");
-            Assert(store.Save(keyword, SeasonalityMasks.Defaults[3], ordered, annual, "213,2", "desktop", actual), "save");
+            var firstRun = store.BeginRun();
+            Assert(store.Save(firstRun, keyword, SeasonalityMasks.Defaults[3], ordered, annual, "213,2", "desktop", actual), "save");
             var saved = new SeasonalityStore(project).Read().Single();
-            Assert(saved.Total == 66 && saved.Query == ordered && saved.Coverage == "12/12" && saved.Values["2025-01-01"] == 0, "persist full series");
-            Assert(!store.Save(keyword, SeasonalityMasks.Defaults[3], ordered, annual, "213,2", "desktop", gap), "keep complete series");
-            Assert(store.Read().Single().Total == 66, "incomplete update must keep previous complete series");
-            Assert(store.Save(keyword, SeasonalityMasks.Defaults[3], ordered, annual, "2", "desktop", gap), "save incomplete scope");
-            saved = store.Read().Single(item => item.Regions == "2");
+            Assert(saved.Total == 66 && saved.Query == ordered && saved.Coverage == "12/12" &&
+                saved.Values["2025-01-01"] == 0 && saved.CollectedAt != "—", "persist full series with the run time");
+            Assert(!store.Save(firstRun, keyword, SeasonalityMasks.Defaults[3], ordered, annual, "213,2", "desktop", gap),
+                "duplicate within the same run must preserve the initial record");
+            var secondRun = store.BeginRun();
+            Assert(store.Save(secondRun, keyword, SeasonalityMasks.Defaults[3], ordered, annual, "213,2", "desktop", gap),
+                "keep a later, incomplete run with identical scope");
+            var history = new SeasonalityStore(project).Read();
+            Assert(history.Count == 2 && history.Any(item => item.Total == 66),
+                "preserve both runs with the same settings after reopening");
+            saved = history.Single(item => !item.Total.HasValue);
             Assert(!saved.Total.HasValue && saved.Coverage == "11/12" && !saved.Values.ContainsKey("2025-01-01"), "no fabricated annual total");
+            using (var connection = open())
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText = @"CREATE TABLE Module_XMLRiverNew_Seasonality AS
+SELECT KeywordId,Mask,Query,Grouping,StartDate,EndDate,Regions,Devices,Series,Total,ExpectedCount
+FROM Module_XMLRiverNew_SeasonalityHistory WHERE Total IS NOT NULL";
+                command.ExecuteNonQuery();
+            }
+            history = new SeasonalityStore(project).Read();
+            Assert(history.Count == 3 && history.Last().CollectedAt == "—" && history.Last().Total == 66,
+                "show existing project records alongside the new collection history");
+            var otherKeyword = marked.Single(row => row.GroupId == 3);
+            Assert(store.Save(secondRun, otherKeyword, SeasonalityMasks.Defaults[3], ordered, annual, "2,213", "desktop", actual),
+                "store the second selected phrase");
+            history = store.Read(new[] { (int)keyword.Id, (int)otherKeyword.Id });
+            Assert(store.Read(new[] { (int)otherKeyword.Id }).Count == 1, "read history for the selected phrase");
+            var combined = SavedSeasonality.CombinedLatest(history.OrderBy(item => item.RunId == secondRun.Id ? 0 : 1), 2).Single();
+            Assert(!combined.Total.HasValue && combined.Coverage == "11/12" && combined.Values["2025-02-01"] == 2 &&
+                !combined.Values.ContainsKey("2025-01-01"), "sum compatible periods and preserve gaps");
+            var bothComplete = history.Where(item => item.Total.HasValue && item.RunId != null);
+            Assert(SavedSeasonality.CombinedLatest(bothComplete, 2).Single().Total == 132,
+                "sum full histories despite a different region order");
+            Assert(!SavedSeasonality.CombinedLatest(history, 3).Any(), "avoid partial selection totals");
             VerifyEstimate(new SeasonalityWindow(project, null, activeGroupIds: new[] { 1 }, activeGroupName: "QA"));
             VerifyEstimate(new SeasonalityWindow(project, null, true, activeGroupIds: new[] { 1 }, activeGroupName: "QA"));
             var emptyGroup = new SeasonalityWindow(project, null, activeGroupIds: new[] { 4 }, activeGroupName: "Без отметок");
@@ -147,6 +208,57 @@ INSERT INTO Module_YandexWordstat VALUES(5,0,2,1,NULL),(9,2,2,2,2);";
                 "empty active group does not include other groups");
             emptyGroup.Close();
         }
+    }
+
+    private static void VerifySeasonalityChart()
+    {
+        Assert(SeasonalityChart.FormatDate("2026-01-01", "month") == "январь 2026" &&
+            SeasonalityChart.FormatDate("2026-01-09", "day") == "09.01.2026", "use month names for monthly chart axes");
+        var details = new SeasonalityDetails();
+        Grid panes = details.WithResults(new DataGrid());
+        var splitter = panes.Children.OfType<GridSplitter>().Single();
+        var size = new Size(800, 360);
+        panes.Measure(size);
+        panes.Arrange(new Rect(size));
+        double before = panes.ColumnDefinitions[2].ActualWidth;
+        splitter.RaiseEvent(new DragStartedEventArgs(0, 0) { RoutedEvent = Thumb.DragStartedEvent });
+        splitter.RaiseEvent(new DragDeltaEventArgs(-140, 0) { RoutedEvent = Thumb.DragDeltaEvent });
+        splitter.RaiseEvent(new DragCompletedEventArgs(-140, 0, false) { RoutedEvent = Thumb.DragCompletedEvent });
+        panes.Measure(size);
+        panes.Arrange(new Rect(size));
+        Assert(panes.ColumnDefinitions[2].ActualWidth > before, "drag left to widen the graph");
+        Assert(details.Items.OfType<TabItem>().Select(item => item.Header).SequenceEqual(new[] { "График", "Столбцы", "Таблица" }),
+            "offer line, column and table views");
+
+        if (SystemParameters.HighContrast)
+            return;
+        var points = new[]
+        {
+            new SeasonalityPoint { Date = "2025-01-01", Count = 2 },
+            new SeasonalityPoint { Date = "2025-02-01" },
+            new SeasonalityPoint { Date = "2025-03-01", Count = 4 }
+        };
+        int[] lineXs = ChartColoredPixels(new SeasonalityChart(), points);
+        Assert(lineXs.Any(x => x < 60) && lineXs.Any(x => x > 270) &&
+            !lineXs.Any(x => x > 100 && x < 220), "draw data points without connecting them across missing data");
+        int[] bars = ChartColoredPixels(new SeasonalityChart(true), points);
+        Assert(bars.Any(x => x < 100) && bars.Any(x => x > 235) &&
+            !bars.Any(x => x > 155 && x < 190), "draw bars on either side of a missing period");
+    }
+
+    private static int[] ChartColoredPixels(SeasonalityChart chart, SeasonalityPoint[] points)
+    {
+        chart.ShowPoints(points);
+        const int width = 320, height = 150;
+        chart.Measure(new Size(width, height));
+        chart.Arrange(new Rect(0, 0, width, height));
+        var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(chart);
+        byte[] pixels = new byte[width * height * 4];
+        bitmap.CopyPixels(pixels, width * 4, 0);
+        return Enumerable.Range(0, width * height)
+            .Where(i => pixels[i * 4] == 167 && pixels[i * 4 + 1] == 96 && pixels[i * 4 + 2] == 57)
+            .Select(i => i % width).ToArray();
     }
 
     private static void CheckRegionPreferences(string work)
@@ -245,24 +357,43 @@ INSERT INTO Module_YandexWordstat VALUES(5,0,2,1,NULL),(9,2,2,2,2);";
         }
         var controls = DialogControls(window);
         var status = controls.Children.OfType<TextBlock>().Single();
-        Assert(status.Text.Contains("Запросов к XMLRiver: до 4. Стоимость: до 0,1 ₽"), "estimate for all four masks");
+        bool frequenciesOnly = window.Title.StartsWith("ЧАСТОТЫ");
+        Assert(status.Text.Contains(frequenciesOnly ? "Запросов к XMLRiver: до 4. Стоимость: до 0,1 ₽" :
+            "Запросов к XMLRiver: до 1. Стоимость: до 0,025 ₽"), "estimate only for supported masks");
         var options = ((StackPanel)controls.Children[0]).Children.OfType<WrapPanel>().ToArray();
-        var preset = options[0].Children.OfType<ComboBox>()
-            .FirstOrDefault(combo => combo.SelectedItem.ToString() == "Год (12 полных месяцев)");
-        if (preset != null)
+        var updateTable = options.SelectMany(row => row.Children.OfType<CheckBox>())
+            .SingleOrDefault(box => Equals(box.Content, "Обновлять частоты в таблице фраз"));
+        Assert((updateTable == null) == frequenciesOnly, "combined collection offered only in seasonality");
+        if (updateTable != null)
         {
-            var dates = options[1].Children.OfType<DatePicker>().ToArray();
-            var lastMonth = dates[1].SelectedDate.Value;
-            Assert(dates[0].SelectedDate.Value == lastMonth.AddDays(1).AddMonths(-12), "year preset");
-            preset.SelectedIndex = 0;
-            Assert(dates[0].SelectedDate.Value == lastMonth.AddDays(1).AddMonths(-1) && !dates[0].IsEnabled, "previous month preset");
-            preset.SelectedIndex = 1;
-            dates[0].SelectedDate = new DateTime(2025, 3, 15);
-            Assert(dates[0].SelectedDate.Value == new DateTime(2025, 3, 1) &&
-                dates[1].SelectedDate.Value == new DateTime(2025, 3, 31), "calendar month picker");
-            preset.SelectedIndex = 3;
-            Assert(dates.All(date => date.IsEnabled), "custom date range");
+            Assert(updateTable.IsChecked == false, "updating phrase columns requires opting in");
+            string estimate = status.Text;
+            updateTable.IsChecked = true;
+            Assert(status.Text == estimate, "combined collection uses the same requests");
         }
+        var preset = options.SelectMany(row => row.Children.OfType<ComboBox>())
+            .Single(combo => combo.Items.Contains("Свой период"));
+        var dates = options[1].Children.OfType<DatePicker>().ToArray();
+        var lastMonth = dates[1].SelectedDate.Value;
+        Assert(preset.SelectedIndex == (frequenciesOnly ? 0 : 2), "default period for each window");
+        preset.SelectedIndex = 2;
+        Assert(dates[0].SelectedDate.Value == lastMonth.AddDays(1).AddMonths(-12), "year preset");
+        preset.SelectedIndex = 0;
+        Assert(dates[0].SelectedDate.Value == lastMonth.AddDays(1).AddMonths(-1) && !dates[0].IsEnabled, "previous month preset");
+        preset.SelectedIndex = 1;
+        dates[0].SelectedDate = new DateTime(2025, 3, 15);
+        Assert(dates[0].SelectedDate.Value == new DateTime(2025, 3, 1) &&
+            dates[1].SelectedDate.Value == new DateTime(2025, 3, 31), "calendar month picker");
+        var grouping = options[1].Children.OfType<ComboBox>().Single(combo => combo.Items.Contains("Дни"));
+        preset.SelectedIndex = preset.Items.IndexOf("Последние 60 дней");
+        var today = DateTime.UtcNow.AddHours(3).Date;
+        Assert(grouping.SelectedItem.ToString() == "Дни" && dates[0].SelectedDate.Value == today.AddDays(-60) &&
+            dates[1].SelectedDate.Value == today.AddDays(-1), "preset for the latest 60 complete days");
+        Assert(status.Text.Contains("Запросов к XMLRiver: до 4. Стоимость: до 0,1 ₽"), "one history request per mask across 60 days");
+        preset.SelectedIndex = 3;
+        Assert(dates.All(date => date.IsEnabled), "custom date range");
+        grouping.SelectedIndex = 2;
+        Assert(status.Text.Contains("Запросов к XMLRiver: до 4. Стоимость: до 0,1 ₽"), "enable all four masks for daily history");
         var groupSelector = options[0].Children.OfType<ComboBox>().Single(combo => combo.SelectedItem.ToString() == "Активная: QA");
         groupSelector.SelectedIndex = 1;
         Assert(status.Text.Contains("Запросов к XMLRiver: до 8. Стоимость: до 0,2 ₽"), "all groups remains explicitly selectable");

@@ -10,6 +10,8 @@ using KeyCollector.Module.YandexBase.Shared.Collections;
 
 internal sealed class RegionPicker : StackPanel
 {
+    private static readonly Lazy<Dictionary<string, string>> DisplayNames = new Lazy<Dictionary<string, string>>(() =>
+        Catalog().ToDictionary(entry => entry.Id.ToString(CultureInfo.InvariantCulture), entry => entry.Name));
     internal sealed class Entry
     {
         public readonly int Id;
@@ -133,6 +135,17 @@ internal sealed class RegionPicker : StackPanel
         return new[] { new Entry(0, "Все регионы") }.Concat(regions
             .Select(item => new Entry(item.Id, names.Contains(item.Header) ? item.Header + " (" + item.Id + ")" : item.Header))
             .OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)).ToArray();
+    }
+
+    internal static string DisplayRegionNames(string ids)
+    {
+        if (string.IsNullOrEmpty(ids))
+            return "Все регионы";
+        return string.Join(", ", ids.Split(',').Select(id =>
+        {
+            string name;
+            return DisplayNames.Value.TryGetValue(id, out name) ? name : id;
+        }));
     }
 
     internal string GetRegionList()
