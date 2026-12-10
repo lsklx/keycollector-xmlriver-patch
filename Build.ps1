@@ -32,10 +32,10 @@ $programReferences = @(
     'InfragisticsWPF4.Ribbon.v21.2', 'InfragisticsWPF4.v21.2', 'Prism.Wpf', 'KeyCollector.Core', 'KeyCollector.SQL'
 ) | ForEach-Object { Join-Path $program ('Common\' + $_ + '.dll') }
 $frameworkReferences = @(
-    'System.Web.Extensions.dll', 'System.Web.dll', 'System.Data.dll', 'System.Core.dll', 'System.Xaml.dll',
+    'System.Web.Extensions.dll', 'System.Web.dll', 'System.Data.dll', 'System.Core.dll', 'System.Xaml.dll', 'System.Xml.Linq.dll',
     'WPF\PresentationCore.dll', 'WPF\PresentationFramework.dll', 'WPF\WindowsBase.dll'
 ) | ForEach-Object { Join-Path $framework $_ }
-$moduleReferences = @('Module.XMLRiver.dll', 'Module.YandexBase.Shared.dll') |
+$moduleReferences = @('Module.XMLRiver.dll', 'Module.YandexBase.Shared.dll', 'Module.SERP.Shared.dll') |
     ForEach-Object { Join-Path $program ('Modules\' + $_) }
 $references = $programReferences + $frameworkReferences + $moduleReferences
 foreach ($file in @($compiler) + $references) {

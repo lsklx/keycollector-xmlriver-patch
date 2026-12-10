@@ -3,15 +3,23 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Web;
+using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
 using Castle.DynamicProxy;
 using KeyCollector.Project;
 using KeyCollector.SQL;
 
 internal static class Verify
 {
+    [DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out uint color, int size);
+
     [STAThread]
     private static void Main(string[] args)
     {
@@ -29,7 +37,7 @@ internal static class Verify
         };
         Environment.SetEnvironmentVariable("PATH", Path.Combine(installation, "Common") + ";" + Environment.GetEnvironmentVariable("PATH"));
         Check(args[1]);
-        Console.WriteLine("OK: native region catalog and mapping, four masks, month/week/day ranges, GET encoding, offline XMLRiver parsing, rejection of API errors, project storage and window initialization.");
+        Console.WriteLine("OK: native region catalog and mapping, four masks, month/week/day ranges, GET encoding, offline XMLRiver parsing, rejection of API errors, project storage, window palette and initialization.");
     }
 
     private static void Check(string work)
@@ -61,11 +69,18 @@ internal static class Verify
         Throws<ArgumentException>(() => new SeasonalityPeriod("week", new DateTime(2025, 1, 7), new DateTime(2025, 1, 26)));
         Throws<ArgumentException>(() => new SeasonalityPeriod("day", new DateTime(2025, 1, 6), new DateTime(2025, 1, 7)));
         string url = "https://xmlriver.com/wordstat/new/json?user=fixture-user&key=fixture-key";
+        CheckQuickSerp(url);
         Uri request = XmlRiverClient.BuildSeasonalityUri(url, ordered + " &", "213,2", "desktop", annual);
         var query = HttpUtility.ParseQueryString(request.Query);
         Assert(query["query"] == ordered + " &" && query["pagetype"] == "history" && query["period"] == "month", "GET structure");
         Assert(query["start"] == "01.01.2025" && query["end"] == "31.12.2025" && query["regions"] == "213,2" &&
             query["device"] == "desktop" && request.AbsoluteUri.Contains("%26"), "GET date, scope and encoding");
+        var singleMonth = new SeasonalityPeriod("month", new DateTime(2025, 3, 1), new DateTime(2025, 3, 31));
+        var padded = HttpUtility.ParseQueryString(XmlRiverClient.BuildSeasonalityUri(url, ordered, "", "", singleMonth).Query);
+        Assert(padded["start"] == "01.01.2025" && padded["end"] == "31.03.2025" &&
+            singleMonth.Dates().Count() == 1, "pad the XMLRiver range without changing the displayed month");
+        var twoMonths = new SeasonalityPeriod("month", new DateTime(2025, 2, 1), new DateTime(2025, 3, 31));
+        Assert(twoMonths.RequestStart == new DateTime(2025, 1, 1) && twoMonths.Dates().Count() == 2, "pad two-month range");
 
         var points = annual.Dates().Select((date, index) => new
         {
@@ -73,6 +88,8 @@ internal static class Verify
             absoluteValue = index.ToString()
         }).ToArray();
         string data = WordstatData.Json().Serialize(new { totalValue = 11, graph = new { isQueryInvalid = false, tableData = points } });
+        var selectedMonth = SeasonalitySeries.Parse(data, singleMonth);
+        Assert(selectedMonth.Values.Count == 1 && selectedMonth.Values["2025-03-01"] == 2, "keep only selected month from the response");
         string fixtures = Path.Combine(work, "fixtures");
         Directory.CreateDirectory(fixtures);
         File.WriteAllText(Path.Combine(fixtures, XmlRiverClient.FixtureName(ordered, "213,2", "desktop", "history:month:01.01.2025:31.12.2025")), data);
@@ -124,19 +141,90 @@ INSERT INTO Module_YandexWordstat VALUES(5,0,2,1,NULL),(9,2,2,2,2);";
             VerifyEstimate(new SeasonalityWindow(project, null, activeGroupIds: new[] { 1 }, activeGroupName: "QA"));
             VerifyEstimate(new SeasonalityWindow(project, null, true, activeGroupIds: new[] { 1 }, activeGroupName: "QA"));
             var emptyGroup = new SeasonalityWindow(project, null, activeGroupIds: new[] { 4 }, activeGroupName: "Без отметок");
-            var emptyControls = (StackPanel)((DockPanel)emptyGroup.Content).Children[0];
+            var emptyControls = DialogControls(emptyGroup);
             Assert(emptyControls.Children.OfType<TextBlock>().Single().Text.Contains("Запросов к XMLRiver: до 0. Стоимость: до 0 ₽"),
                 "empty active group does not include other groups");
             emptyGroup.Close();
         }
     }
 
+    private static void CheckQuickSerp(string account)
+    {
+        var xml = new QuickSerpRequest(QuickSerpSource.YandexXml, 100, "213", "", "", "mobile", "", false);
+        var live = new QuickSerpRequest(QuickSerpSource.YandexLive, 100, "213", "ru", "ru", "tablet", "example.ru", true);
+        Assert(xml.PageCount == 1 && xml.Estimate(1000) == 28m, "Yandex Search API estimate");
+        Assert(live.PageCount == 10 && live.Estimate(1000) == 250m, "live search estimate for ten pages");
+        var xmlUrl = xml.BuildUri(account, "a & b", 0);
+        var args = HttpUtility.ParseQueryString(xmlUrl.Query);
+        Assert(xmlUrl.AbsolutePath == "/yandex/xml" && args["query"] == "a & b" && args["format"] == "xml" &&
+            args["page"] == "0" && args["lr"] == "213" && args["groupby"].Contains("groups-on-page=100"), "Search API parameters");
+        var liveUrl = live.BuildUri(account, "example", 9);
+        args = HttpUtility.ParseQueryString(liveUrl.Query);
+        Assert(liveUrl.AbsolutePath == "/search_yandex/xml" && args["page"] == "9" && args["groupby"] == "10" &&
+            args["domain"] == "ru" && args["lang"] == "ru" && args["device"] == "tablet", "live search parameters");
+        const string prefix = "<yandexsearch><response><found priority='all'>1000</found><results><grouping>";
+        const string suffix = "</grouping></results></response></yandexsearch>";
+        const string other = "<group><doc><url>https://unrelated.example.ru.evil.test/</url><title>Other</title></doc></group>";
+        const string target = "<group><doc><url>https://shop.example.ru/</url><title>Example</title><contenttype>organic</contenttype></doc></group>";
+        const string weather = "<group><doc><contenttype>weather</contenttype></doc></group>";
+        int pages = 0;
+        var result = QuickSerpResult.Collect(live, "example", (req, phrase, page, token) =>
+        {
+            pages++;
+            var groups = page == 0 ? string.Concat(Enumerable.Repeat(other, 10)) : weather + target;
+            return QuickSerpPage.Parse(prefix + groups + suffix, page * req.PageSize);
+        }, CancellationToken.None);
+        Assert(pages == 2 && result.Match.Position == 12 && result.DocsCount == 1000 && result.Items.Count == 11,
+            "live pagination, special results, domain matching and early stop");
+        Assert(QuickSerpPage.Parse("<yandexsearch><response><error code='15'/></response></yandexsearch>", 0).Slots == 0, "confirmed empty response");
+        Throws<ProviderException>(() => QuickSerpPage.Parse("<yandexsearch><response><error code='110'/></response></yandexsearch>", 0));
+        Throws<InvalidDataException>(() => QuickSerpPage.Parse("<html />", 0));
+    }
+
     private static void VerifyEstimate(SeasonalityWindow window)
     {
-        var controls = (StackPanel)((DockPanel)window.Content).Children[0];
+        var handle = new WindowInteropHelper(window).EnsureHandle();
+        uint corners;
+        if (DwmGetWindowAttribute(handle, 33, out corners, sizeof(uint)) == 0)
+        {
+            Assert(corners == 1, "square native window corners");
+            Console.WriteLine("DWM corners: square.");
+        }
+        if (!SystemParameters.HighContrast)
+        {
+            Assert(((SolidColorBrush)window.Background).Color == Color.FromRgb(245, 246, 248), "dialog background");
+            var fieldStyle = (Style)window.Resources[typeof(ComboBox)];
+            var background = fieldStyle.Setters.OfType<Setter>().Single(setter => setter.Property == Control.BackgroundProperty);
+            Assert(((SolidColorBrush)background.Value).Color == Colors.White, "white fields");
+            var title = (WordstatTitleBar)((DockPanel)window.Content).Children[0];
+            Assert(((SolidColorBrush)title.Background).Color == Color.FromRgb(89, 131, 213), "blue title bar");
+            var buttons = ((StackPanel)title.Children[0]).Children.OfType<Button>().ToArray();
+            Assert(buttons.Select(AutomationProperties.GetName).SequenceEqual(new[] { "Свернуть", "Развернуть", "Закрыть" }),
+                "accessible window controls");
+            Assert(buttons.All(button => ((SolidColorBrush)button.Foreground).Color == Colors.White), "white window controls");
+            Assert(title.Children.Count == 2 && title.Children[1] is TextBlock, "no title bar icon");
+            Assert(window.Title == window.Title.ToUpperInvariant(), "uppercase title");
+        }
+        var controls = DialogControls(window);
         var status = controls.Children.OfType<TextBlock>().Single();
         Assert(status.Text.Contains("Запросов к XMLRiver: до 4. Стоимость: до 0,1 ₽"), "estimate for all four masks");
         var options = ((StackPanel)controls.Children[0]).Children.OfType<WrapPanel>().ToArray();
+        var preset = options[0].Children.OfType<ComboBox>()
+            .FirstOrDefault(combo => combo.SelectedItem.ToString() == "Год (12 полных месяцев)");
+        if (preset != null)
+        {
+            var dates = options[1].Children.OfType<DatePicker>().ToArray();
+            var lastMonth = dates[1].SelectedDate.Value;
+            Assert(dates[0].SelectedDate.Value == lastMonth.AddDays(1).AddMonths(-12), "year preset");
+            preset.SelectedIndex = 0;
+            Assert(dates[0].SelectedDate.Value == lastMonth.AddDays(1).AddMonths(-1) && !dates[0].IsEnabled, "previous month preset");
+            preset.SelectedIndex = 1;
+            dates[0].SelectedDate = new DateTime(2025, 3, 15);
+            Assert(dates[0].SelectedDate.Value == new DateTime(2025, 3, 1) &&
+                dates[1].SelectedDate.Value == new DateTime(2025, 3, 31), "calendar month picker");
+            preset.SelectedIndex = 3;
+            Assert(dates.All(date => date.IsEnabled), "custom date range");
+        }
         var groupSelector = options[0].Children.OfType<ComboBox>().Single(combo => combo.SelectedItem.ToString() == "Активная: QA");
         groupSelector.SelectedIndex = 1;
         Assert(status.Text.Contains("Запросов к XMLRiver: до 8. Стоимость: до 0,2 ₽"), "all groups remains explicitly selectable");
@@ -148,6 +236,11 @@ INSERT INTO Module_YandexWordstat VALUES(5,0,2,1,NULL),(9,2,2,2,2);";
             mask.IsChecked = false;
         Assert(status.Text.Contains("Запросов к XMLRiver: до 1. Стоимость: до 0,025 ₽"), "estimate for one mask");
         window.Close();
+    }
+
+    private static StackPanel DialogControls(SeasonalityWindow window)
+    {
+        return (StackPanel)((DockPanel)((DockPanel)window.Content).Children[1]).Children[0];
     }
 
     private static void Assert(bool condition, string description)

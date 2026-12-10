@@ -27,7 +27,7 @@ internal sealed class RegionPicker : StackPanel
     private readonly WrapPanel pinnedList = new WrapPanel { MaxWidth = 350 };
     private readonly List<Entry> pinned = new List<Entry>();
 
-    internal RegionPicker()
+    internal RegionPicker(bool allowMultiple = true)
     {
         entries = Catalog();
         selector = new ComboBox
@@ -39,13 +39,16 @@ internal sealed class RegionPicker : StackPanel
             MinWidth = 205,
             MaxWidth = 290,
             SelectedIndex = 0,
-            ToolTip = "Начни вводить название или выбери регион из списка. Можно также ввести ID через запятую."
+            ToolTip = allowMultiple
+                ? "Начни вводить название или выбери регион из списка. Можно также ввести ID через запятую."
+                : "Начни вводить название или выбери регион из списка. Можно также ввести ID."
         };
         TextSearch.SetTextPath(selector, "Name");
         System.Windows.Automation.AutomationProperties.SetName(selector, "Регион Яндекса");
         var line = new StackPanel { Orientation = Orientation.Horizontal };
         line.Children.Add(selector);
-        line.Children.Add(add);
+        if (allowMultiple)
+            line.Children.Add(add);
         Children.Add(line);
         Children.Add(pinnedList);
         add.IsEnabled = false;

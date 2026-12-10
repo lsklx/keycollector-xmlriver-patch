@@ -14,6 +14,7 @@ public sealed class ExistingXmlRiverMenu
 {
 	public const string Caption = "Собрать частоты имеющихся фраз";
     private const string SeasonalityCaption = "Сезонность по маскам XMLRiver";
+    private const string QuickSerpCaption = "Быстрый сбор выдачи и позиций";
 
 	private readonly IRibbonManager manager;
 
@@ -21,6 +22,7 @@ public sealed class ExistingXmlRiverMenu
 
 	private readonly ICommand frequencies;
     private readonly ICommand seasonality;
+    private readonly ICommand quickSerp;
 
 	private readonly string iconSource;
 
@@ -30,7 +32,8 @@ public sealed class ExistingXmlRiverMenu
 
 	private int attempts;
 
-	public ExistingXmlRiverMenu(IRibbonManager manager, ICommand phrases, ICommand frequencies, string iconSource = null, ICommand seasonality = null)
+	public ExistingXmlRiverMenu(IRibbonManager manager, ICommand phrases, ICommand frequencies, string iconSource = null,
+        ICommand seasonality = null, ICommand quickSerp = null)
 	{
 		if (manager == null)
 		{
@@ -48,6 +51,7 @@ public sealed class ExistingXmlRiverMenu
 		this.phrases = phrases;
 		this.frequencies = frequencies;
         this.seasonality = seasonality;
+        this.quickSerp = quickSerp;
 		this.iconSource = iconSource;
 	}
 
@@ -126,6 +130,9 @@ public sealed class ExistingXmlRiverMenu
         if (seasonality != null && !menuTool.Items.OfType<ButtonTool>().Any(button => object.Equals(button.Caption, SeasonalityCaption)))
             menuTool.Items.Add(manager.CreateButtonTool(SeasonalityCaption, "Parsing.PaidAPI.XMLRiver.Seasonality", icon,
                 "Сезонность по маскам XMLRiver", "Динамика отмеченных фраз за выбранный период с разбивкой по месяцам, неделям или дням.", seasonality, null));
+        if (quickSerp != null && !menuTool.Items.OfType<ButtonTool>().Any(button => object.Equals(button.Caption, QuickSerpCaption)))
+            menuTool.Items.Add(manager.CreateButtonTool(QuickSerpCaption, "Parsing.PaidAPI.XMLRiver.QuickSerp", icon,
+                "Быстрый сбор выдачи и позиций", "Яндекс через Search API или живую выдачу XMLRiver.", quickSerp, null));
 		attached.Add(menuTool);
 		Program.Log("existing XMLRiver menu frequency entry attached; original menu preserved");
 		return true;

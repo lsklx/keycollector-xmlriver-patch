@@ -107,7 +107,7 @@ public sealed class XmlRiverClient
 			{
 				return value.Data;
 			}
-			WordstatData wordstatData = WordstatData.Parse(Download(uri, token));
+			WordstatData wordstatData = Download(uri, token, WordstatData.Parse);
 			if (cache.Count >= 128)
 			{
 				cache.Clear();
@@ -141,7 +141,7 @@ public sealed class XmlRiverClient
 			{
 				return value.Data;
 			}
-			FrequencyData frequencyData = FrequencyData.Parse(Download(uri, token));
+			FrequencyData frequencyData = Download(uri, token, FrequencyData.Parse);
 			token.ThrowIfCancellationRequested();
 			if (frequencyCache.Count >= 128)
 			{
@@ -165,7 +165,7 @@ public sealed class XmlRiverClient
         var uri = new UriBuilder(BuildUri(url, query, regions, device, "history"));
         uri.Query = uri.Query.TrimStart('?') +
             "&period=" + period.Grouping +
-            "&start=" + period.Start.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture) +
+            "&start=" + period.RequestStart.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture) +
             "&end=" + period.End.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
         return uri.Uri;
     }
@@ -176,7 +176,21 @@ public sealed class XmlRiverClient
         slots.Wait(token);
         try
         {
-            return SeasonalitySeries.Parse(Download(uri, token), period);
+            return Download(uri, token, text => SeasonalitySeries.Parse(text, period));
+        }
+        finally
+        {
+            slots.Release();
+        }
+    }
+
+    internal QuickSerpPage FetchSerpPage(QuickSerpRequest request, string query, int page, CancellationToken token)
+    {
+        var uri = request.BuildUri(settings.UpstreamUrl, query, page);
+        slots.Wait(token);
+        try
+        {
+            return Download(uri, token, text => QuickSerpPage.Parse(text, page * request.PageSize));
         }
         finally
         {
@@ -192,16 +206,23 @@ public sealed class XmlRiverClient
 		}
 	}
 
-	private string Download(Uri uri, CancellationToken token)
+	private T Download<T>(Uri uri, CancellationToken token, Func<string, T> parse)
 	{
 		token.ThrowIfCancellationRequested();
 		if (!string.IsNullOrWhiteSpace(settings.OfflineFixtureDirectory))
 		{
 			NameValueCollection nameValueCollection = HttpUtility.ParseQueryString(uri.Query);
             string mode = nameValueCollection["pagetype"];
+            string region = nameValueCollection["regions"];
+            if (mode == null)
+            {
+                mode = uri.AbsolutePath + ":" + nameValueCollection["page"] + ":" + nameValueCollection["groupby"] +
+                    ":" + nameValueCollection["domain"] + ":" + nameValueCollection["lang"];
+                region = nameValueCollection["lr"];
+            }
             if (nameValueCollection["period"] != null)
                 mode += ":" + nameValueCollection["period"] + ":" + nameValueCollection["start"] + ":" + nameValueCollection["end"];
-			string text = Path.Combine(settings.OfflineFixtureDirectory, FixtureName(nameValueCollection["query"], nameValueCollection["regions"], nameValueCollection["device"], mode));
+			string text = Path.Combine(settings.OfflineFixtureDirectory, FixtureName(nameValueCollection["query"], region, nameValueCollection["device"], mode));
 			if (!File.Exists(text))
 			{
 				throw new InvalidDataException("No offline fixture for this query, region, device and mode");
@@ -213,7 +234,7 @@ public sealed class XmlRiverClient
 			Program.Log("offline fixture mode=" + nameValueCollection["pagetype"] + "; no network request");
 			string result = File.ReadAllText(text, new UTF8Encoding(false, true));
 			token.ThrowIfCancellationRequested();
-			return result;
+			return parse(result);
 		}
 		if (!settings.AllowLiveRequests)
 		{
@@ -252,15 +273,9 @@ public sealed class XmlRiverClient
 								}
 								stringBuilder.Append(array, 0, num);
 							}
-							string text2 = stringBuilder.ToString();
-							Dictionary<string, object> dictionary = WordstatData.Json().DeserializeObject(text2) as Dictionary<string, object>;
-							if (dictionary == null)
-							{
-								throw new InvalidDataException("Expected JSON object");
-							}
-							WordstatData.CheckProviderError(dictionary);
+							T parsed = parse(stringBuilder.ToString());
 							Program.Log("upstream success attempt=" + i);
-							return text2;
+							return parsed;
 						}
 					}
 				}

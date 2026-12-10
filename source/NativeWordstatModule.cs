@@ -10,8 +10,14 @@ using System.Windows.Threading;
 using Castle.DynamicProxy;
 using KeyCollector.Core;
 using KeyCollector.Models;
+using KeyCollector.Module.SERP.Shared.Models;
+using KeyCollector.Module.SERP.Shared.Models.Data;
+using KeyCollector.Module.SERP.Shared.Models.Position;
+using KeyCollector.Module.SERP.Shared.Parsing;
+using KeyCollector.Module.SERP.Shared.Project;
 using KeyCollector.Module.XMLRiver.Models;
 using KeyCollector.Modules;
+using KeyCollector.Parsing;
 using KeyCollector.Project;
 using KeyCollector.Services;
 using KeyCollector.Tasks.Decorators;
@@ -71,7 +77,7 @@ public sealed class NativeWordstatModule : AModule
 		{
 			get
 			{
-				return "1.3-rc";
+				return "1.3-rc.2";
 			}
 		}
 	}
@@ -167,7 +173,8 @@ public sealed class NativeWordstatModule : AModule
 				}
 				ICommand phrases = (ICommand)aModule.GetType().GetProperty("OpenKeywordsParsingDialogCommand").GetValue(aModule, null);
 				menuExtension = new ExistingXmlRiverMenu(manager, phrases, new DelegateCommand(() => ShowWordstatWindow(true)),
-                    seasonality: new DelegateCommand(() => ShowWordstatWindow(false)));
+                    seasonality: new DelegateCommand(() => ShowWordstatWindow(false)),
+                    quickSerp: new DelegateCommand(ShowQuickSerpWindow));
 			}
 			menuExtension.Start();
 		}
@@ -200,6 +207,55 @@ public sealed class NativeWordstatModule : AModule
             Program.Log("XMLRiver batch window failed type=" + error.GetType().Name);
             MessageBox.Show("Не удалось открыть окно XMLRiver: " + error.GetType().Name + ".", "XMLRiver");
         }
+    }
+
+    private void ShowQuickSerpWindow()
+    {
+        if (activeProject == null || clientProvider == null)
+        {
+            MessageBox.Show("Открой проект Key Collector.", "XMLRiver");
+            return;
+        }
+        try
+        {
+            var modules = Kernel.Get<IModuleController>().AttachedModules;
+            var kernelProperty = typeof(AModule).GetProperty("Kernel", BindingFlags.Instance | BindingFlags.NonPublic);
+            var kernels = new[] { Kernel }.Concat(modules
+                .Where(module => module.GetType().FullName.StartsWith("KeyCollector.Module.SERP", StringComparison.Ordinal))
+                .Select(module => (IKernel)kernelProperty.GetValue(module, null))).Where(kernel => kernel != null).Distinct().ToArray();
+            var engines = ResolveSerpService<ISearchEngineInfoManager>(kernels);
+            var parsing = ResolveSerpService<IParsingProjectManagerFactory>(kernels);
+            var serp = ResolveSerpService<ISERPParsingProjectManagerFactory>(kernels);
+            ISearchEngineInfo engine;
+            if (engines == null || parsing == null || serp == null ||
+                !engines.TryGetProjectSearchEngineInfo("Yandex", out engine) ||
+                !(engine is ISERPDataSupportedSearchEngineInfo) || !(engine is ISERPPositionSupportedSearchEngineInfo))
+                throw new InvalidOperationException("Native Yandex SERP services unavailable.");
+            var store = new QuickSerpProject(activeProject, parsing, serp, engine);
+            var groups = activeProject.KeywordGroupManager;
+            var group = groups.ActiveKeywordGroup as KeywordGroup;
+            var window = new QuickSerpWindow(new SeasonalityStore(activeProject), store, clientProvider,
+                groups.GetActiveKeywordGroupIds(), group == null ? null : group.Header, RefreshFrequencies);
+            if (Application.Current.MainWindow != null)
+                window.Owner = Application.Current.MainWindow;
+            window.ShowDialog();
+        }
+        catch (Exception error)
+        {
+            Program.Log("XMLRiver quick SERP window failed type=" + error.GetType().Name);
+            MessageBox.Show("Не удалось открыть сбор выдачи. Проверь, что в Key Collector доступен штатный модуль Яндекса.", "XMLRiver");
+        }
+    }
+
+    private static T ResolveSerpService<T>(IKernel[] kernels) where T : class
+    {
+        foreach (var kernel in kernels)
+        {
+            var service = kernel.TryGet<T>();
+            if (service != null)
+                return service;
+        }
+        return null;
     }
 
     private Task RefreshFrequencies()

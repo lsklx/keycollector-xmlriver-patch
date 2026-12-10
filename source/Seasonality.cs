@@ -25,8 +25,8 @@ internal sealed class SeasonalityPeriod
         switch (Grouping)
         {
             case "month":
-                if (Start.Day != 1 || End.AddDays(1).Day != 1 || End < Start.AddMonths(3).AddDays(-1))
-                    throw new ArgumentException("Для месяцев выбери минимум три полных месяца.");
+                if (Start.Day != 1 || End.AddDays(1).Day != 1)
+                    throw new ArgumentException("Для группировки по месяцам выбери полные календарные месяцы.");
                 break;
             case "week":
                 if (Start.DayOfWeek != DayOfWeek.Monday || End.DayOfWeek != DayOfWeek.Sunday || (End - Start).Days < 20)
@@ -45,6 +45,16 @@ internal sealed class SeasonalityPeriod
     {
         for (DateTime date = Start; date <= End; date = Grouping == "month" ? date.AddMonths(1) : date.AddDays(Grouping == "week" ? 7 : 1))
             yield return date;
+    }
+
+    internal DateTime RequestStart
+    {
+        get
+        {
+            // XMLRiver requires at least three complete months for monthly data.
+            DateTime earliestOfThree = End.AddDays(1).AddMonths(-3);
+            return Grouping == "month" && Start > earliestOfThree ? earliestOfThree : Start;
+        }
     }
 }
 

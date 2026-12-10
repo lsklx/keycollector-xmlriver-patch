@@ -3,16 +3,25 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
+using System.Windows.Interop;
+using System.Windows.Media;
 using KeyCollector.Project;
 using KeyCollector.Project.Models;
 
 internal sealed class SeasonalityWindow : Window
 {
+    private const int DwmWindowCornerPreference = 33;
+    private const uint DwmDoNotRound = 1;
+    [DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref uint color, int size);
+
     private sealed class GroupChoice
     {
         internal readonly string Name;
@@ -40,6 +49,11 @@ internal sealed class SeasonalityWindow : Window
         ItemsSource = new[] { "Отмеченные строки", "Строки с неполученными данными" }, SelectedIndex = 0
     };
     private readonly ComboBox grouping = new ComboBox { ItemsSource = new[] { "Месяцы", "Недели", "Дни" }, SelectedIndex = 0 };
+    private readonly ComboBox periodPreset = new ComboBox
+    {
+        ItemsSource = new[] { "Предыдущий месяц", "Выбранный месяц", "Год (12 полных месяцев)", "Свой период" },
+        SelectedIndex = 2
+    };
     private readonly DatePicker start = new DatePicker { MinWidth = 120 };
     private readonly DatePicker end = new DatePicker { MinWidth = 120 };
     private readonly RegionPicker regions = new RegionPicker();
@@ -57,6 +71,7 @@ internal sealed class SeasonalityWindow : Window
     private readonly DataGrid detail = CreateGrid();
     private readonly StackPanel options = new StackPanel();
     private CancellationTokenSource activeRun;
+    private bool updatingPeriod;
     private SeasonalityKeyword[] keywords;
     private readonly GroupChoice activeGroup;
 
@@ -75,12 +90,25 @@ internal sealed class SeasonalityWindow : Window
         else
             activeGroup = new GroupChoice(string.IsNullOrWhiteSpace(activeGroupName) ? "Активная группа" :
                 "Активная: " + activeGroupName, activeIds);
-        Title = previousMonth ? "Частоты имеющихся фраз через XMLRiver" : "Сезонность Wordstat через XMLRiver";
+        Title = (previousMonth ? "Частоты имеющихся фраз через XMLRiver" : "Сезонность Wordstat через XMLRiver")
+            .ToUpperInvariant();
         Width = previousMonth ? 840 : 1080;
         Height = previousMonth ? 320 : 670;
         MinWidth = 720;
         MinHeight = previousMonth ? 280 : 490;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        if (!SystemParameters.HighContrast)
+        {
+            var surface = new SolidColorBrush(Color.FromRgb(245, 246, 248));
+            surface.Freeze();
+            Background = surface;
+            foreach (Type fieldType in new[] { typeof(ComboBox), typeof(TextBox), typeof(DatePicker), typeof(DatePickerTextBox) })
+            {
+                var style = new Style(fieldType, TryFindResource(fieldType) as Style);
+                style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.White));
+                Resources[fieldType] = style;
+            }
+        }
         var root = new DockPanel { Margin = new Thickness(14) };
         var controls = new StackPanel();
         DockPanel.SetDock(controls, Dock.Top);
@@ -89,7 +117,10 @@ internal sealed class SeasonalityWindow : Window
         if (previousMonth)
             options.Children.Add(Row("Строки", rowsMode, "Группа", groups));
         else
-            options.Children.Add(Row("Группа", groups, "Группировка", grouping, "С", start, "По", end));
+        {
+            options.Children.Add(Row("Группа", groups, "Период", periodPreset));
+            options.Children.Add(Row("Группировка", grouping, "С", start, "По", end));
+        }
         options.Children.Add(Row("Регион", regions, "Устройства", devices[0], devices[1], devices[2]));
         masks[3].Content = "Своя маска";
         options.Children.Add(Row("Маски", masks[0], masks[1], masks[2], masks[3], customMask));
@@ -105,7 +136,12 @@ internal sealed class SeasonalityWindow : Window
         tables.Children.Add(detail);
         if (!previousMonth)
             root.Children.Add(tables);
-        Content = root;
+        var frame = new DockPanel();
+        var title = new WordstatTitleBar(this);
+        DockPanel.SetDock(title, Dock.Top);
+        frame.Children.Add(title);
+        frame.Children.Add(root);
+        Content = frame;
 
         Column(results, "Фраза", "Phrase");
         Column(results, "Группа", "Group");
@@ -119,10 +155,13 @@ internal sealed class SeasonalityWindow : Window
         Column(detail, "Начало периода", "Date");
         Column(detail, "Запросов", "Count");
 
-        var now = DateTime.UtcNow.AddHours(3).Date;
-        var month = new DateTime(now.Year, now.Month, 1);
-        start.SelectedDate = month.AddMonths(-12);
-        end.SelectedDate = month.AddDays(-1);
+        ApplyPeriodPreset();
+        periodPreset.SelectionChanged += (sender, args) => ApplyPeriodPreset(true);
+        start.SelectedDateChanged += (sender, args) =>
+        {
+            if (periodPreset.SelectedIndex == 1)
+                ApplyPeriodPreset();
+        };
         LoadRows();
         if (!previousMonth)
             results.ItemsSource = store.Read();
@@ -153,6 +192,51 @@ internal sealed class SeasonalityWindow : Window
         run.Click += RunClicked;
         cancel.Click += (sender, args) => activeRun.Cancel();
         Closing += OnClosing;
+    }
+
+    private void ApplyPeriodPreset(bool chooseDefaultMonth = false)
+    {
+        if (previousMonth || updatingPeriod)
+            return;
+        updatingPeriod = true;
+        try
+        {
+            int preset = periodPreset.SelectedIndex;
+            bool custom = preset == 3;
+            grouping.IsEnabled = custom;
+            start.IsEnabled = custom || preset == 1;
+            end.IsEnabled = custom;
+            var now = DateTime.UtcNow.AddHours(3).Date;
+            var currentMonth = new DateTime(now.Year, now.Month, 1);
+            start.DisplayDateEnd = null;
+            start.ToolTip = preset == 1 ? "Выбери любой день нужного завершённого месяца." : null;
+            if (custom)
+                return;
+
+            grouping.SelectedIndex = 0;
+            var first = currentMonth.AddMonths(preset == 2 ? -12 : -1);
+            if (preset == 1 && !chooseDefaultMonth && start.SelectedDate.HasValue)
+            {
+                var chosen = start.SelectedDate.Value;
+                first = new DateTime(chosen.Year, chosen.Month, 1);
+            }
+            start.SelectedDate = first;
+            if (preset == 1)
+                start.DisplayDateEnd = currentMonth.AddDays(-1);
+            end.SelectedDate = preset == 2 ? currentMonth.AddDays(-1) : first.AddMonths(1).AddDays(-1);
+        }
+        finally
+        {
+            updatingPeriod = false;
+        }
+    }
+
+    protected override void OnSourceInitialized(EventArgs args)
+    {
+        base.OnSourceInitialized(args);
+        IntPtr handle = new WindowInteropHelper(this).Handle;
+        uint corners = DwmDoNotRound;
+        DwmSetWindowAttribute(handle, DwmWindowCornerPreference, ref corners, sizeof(uint));
     }
 
     private bool MissingOnly
